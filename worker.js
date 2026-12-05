@@ -27,16 +27,23 @@ function getBaseUrl(request) {
   return `${u.protocol}//${u.host}`;
 }
 
-function parseMediaId(rawId) {
-  const idParts = String(rawId || '').split(':');
-  const isTmdb = String(rawId || '').startsWith('tmdb:');
-  const mediaLookupId = isTmdb ? `${idParts[0]}:${idParts[1]}` : idParts[0];
-  const seasonStr = isTmdb ? idParts[2] : idParts[1];
-  const episodeStr = isTmdb ? idParts[3] : idParts[2];
+function extractAddonIdAndEpisode(restSegments) {
+  // restSegments after configToken: ['subtitles' | 'stream', type, ...idAndOptionalExtra]
+  const rawJoined = decodeURIComponent(restSegments.slice(2).join('/'));
+  const withoutJson = rawJoined.replace(/\.json$/i, '');
+  // If Nuvio appends /extra.json like /tt123:1:1/search=...
+  const idPart = withoutJson.split('/')[0];
+  const parts = idPart.split(':');
+  const isTmdb = idPart.startsWith('tmdb:');
+  const mediaLookupId = isTmdb ? `${parts[0]}:${parts[1]}` : parts[0];
+  const seasonStr = isTmdb ? parts[2] : parts[1];
+  const episodeStr = isTmdb ? parts[3] : parts[2];
+
   return {
+    rawId: idPart,
     mediaLookupId,
-    season: seasonStr != null && seasonStr !== '' ? Number(seasonStr) : null,
-    episode: episodeStr != null && episodeStr !== '' ? Number(episodeStr) : null,
+    season: seasonStr != null && seasonStr !== '' && !Number.isNaN(Number(seasonStr)) ? Number(seasonStr) : null,
+    episode: episodeStr != null && episodeStr !== '' && !Number.isNaN(Number(episodeStr)) ? Number(episodeStr) : null,
   };
 }
 
@@ -101,8 +108,7 @@ export default {
 
       if (cfg && rest[0] === 'stream' && rest.length >= 3) {
         const stremioType = rest[1];
-        const rawId = decodeURIComponent(rest.slice(2).join('/').replace(/\.json$/i, ''));
-        const { mediaLookupId, season, episode } = parseMediaId(rawId);
+        const { rawId, mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
 
         const [{ streams, cleanTitle, debug }, subtitles] = await Promise.all([
           resolveShowboxStreams({
@@ -158,8 +164,7 @@ export default {
 
       if (cfg && rest[0] === 'subtitles' && rest.length >= 3) {
         const stremioType = rest[1];
-        const rawId = decodeURIComponent(rest.slice(2).join('/').replace(/\.json$/i, ''));
-        const { mediaLookupId, season, episode } = parseMediaId(rawId);
+        const { mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
 
         const subs = await fetchSubtitlesForMedia({
           stremioType,
