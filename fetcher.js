@@ -14,7 +14,7 @@ const subtitleCache = {
   },
 };
 
-
+const TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
 const OPENSUBS_V3_BASE = 'https://opensubtitles-v3.strem.io/subtitles';
 const WYZIE_BASE = 'https://sub.wyzie.ru/search';
 const TTL_6H = 6 * 60 * 60 * 1000;
@@ -83,7 +83,7 @@ async function fetchJsonWithTimeout(url, ms = 6000) {
       signal: controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Accept': 'application/json',
+        Accept: 'application/json',
       },
     });
     if (!resp.ok) return null;
@@ -95,22 +95,47 @@ async function fetchJsonWithTimeout(url, ms = 6000) {
   }
 }
 
+async function resolveImdbId(rawId, stremioType) {
+  const idStr = String(rawId || '').trim();
+  if (idStr.startsWith('tt')) return idStr.split(':')[0];
+  if (!idStr.startsWith('tmdb:')) return '';
+
+  const tmdbId = idStr.split(':')[1];
+  if (!tmdbId) return '';
+
+  const mediaType = stremioType === 'series' ? 'tv' : 'movie';
+  const cacheKey = `imdb:from:tmdb:${mediaType}:${tmdbId}`;
+  const cached = subtitleCache.get(cacheKey);
+  if (cached) return cached;
+
+  const extUrl = `https://api.themoviedb.org/3/${mediaType}/${tmdbId}/external_ids?api_key=${TMDB_API_KEY}`;
+  const data = await fetchJsonWithTimeout(extUrl, 5000);
+  const imdbId = data && typeof data.imdb_id === 'string' && data.imdb_id.startsWith('tt')
+    ? data.imdb_id
+    : '';
+
+  if (imdbId) {
+    subtitleCache.set(cacheKey, imdbId, TTL_6H);
+  }
+  return imdbId;
+}
+
 export async function fetchSubtitlesForMedia({ stremioType, imdbId, season, episode, preferredLangs = [] }) {
-  if (!imdbId || !imdbId.startsWith('tt')) return [];
+  const resolvedId = await resolveImdbId(imdbId, stremioType);
+  if (!resolvedId || !resolvedId.startsWith('tt')) return [];
 
   const resourceType = stremioType === 'series' ? 'series' : 'movie';
-  const hasEpisode = resourceType === 'series' && season != null && episode != null;
-  const lookupId = hasEpisode ? `${imdbId}:${Number(season)}:${Number(episode)}` : imdbId;
+  const hasEpisode = resourceType === 'series' && season != null && episode != null && !Number.isNaN(Number(season)) && !Number.isNaN(Number(episode));
+  const lookupId = hasEpisode ? `${resolvedId}:${Number(season)}:${Number(episode)}` : resolvedId;
 
-  const cacheKey = `subs:v2:${resourceType}:${lookupId}`;
+  const cacheKey = `subs:v3:${resourceType}:${lookupId}`;
   let subs = subtitleCache.get(cacheKey);
 
   if (!subs) {
-    // Keep literal colons in OpenSubtitles v3 path (encoding ':' as '%3A' causes 404s)
     const osUrl = `${OPENSUBS_V3_BASE}/${resourceType}/${lookupId}.json`;
     const wyzieUrl = hasEpisode
-      ? `${WYZIE_BASE}?id=${encodeURIComponent(imdbId)}&season=${Number(season)}&episode=${Number(episode)}`
-      : `${WYZIE_BASE}?id=${encodeURIComponent(imdbId)}`;
+      ? `${WYZIE_BASE}?id=${encodeURIComponent(resolvedId)}&season=${Number(season)}&episode=${Number(episode)}`
+      : `${WYZIE_BASE}?id=${encodeURIComponent(resolvedId)}`;
 
     const [osRes, wyzieRes] = await Promise.allSettled([
       fetchJsonWithTimeout(osUrl, 6000),
@@ -123,12 +148,13 @@ export async function fetchSubtitlesForMedia({ stremioType, imdbId, season, epis
     const osData = osRes.status === 'fulfilled' ? osRes.value : null;
     if (osData && Array.isArray(osData.subtitles)) {
       for (const s of osData.subtitles) {
-        if (!s?.url || seenUrls.has(s.url)) continue;
-        seenUrls.add(s.url);
-        const lang = normalizeLangCode(s.lang);
+        const subUrl = s?.url || s?.download_url;
+        if (!subUrl || seenUrls.has(subUrl)) continue;
+        seenUrls.add(subUrl);
+        const lang = normalizeLangCode(s.lang || s.language);
         combined.push({
           id: String(s.id || `os-${lang}-${combined.length + 1}`),
-          url: s.url,
+          url: subUrl,
           lang,
         });
       }
@@ -137,12 +163,13 @@ export async function fetchSubtitlesForMedia({ stremioType, imdbId, season, epis
     const wyzieData = wyzieRes.status === 'fulfilled' ? wyzieRes.value : null;
     if (Array.isArray(wyzieData)) {
       for (const item of wyzieData) {
-        if (!item?.url || seenUrls.has(item.url)) continue;
-        seenUrls.add(item.url);
-        const lang = normalizeLangCode(item.language || item.lang);
+        const subUrl = item?.url || item?.download_url;
+        if (!subUrl || seenUrls.has(subUrl)) continue;
+        seenUrls.add(subUrl);
+        const lang = normalizeLangCode(item.language || item.lang || item.iso);
         combined.push({
           id: String(item.id || `wyzie-${lang}-${combined.length + 1}`),
-          url: item.url,
+          url: subUrl,
           lang,
         });
       }
