@@ -75,7 +75,7 @@ export function getLanguageDisplay(code) {
   return LANG_NAMES[c] || c.toUpperCase();
 }
 
-async function fetchJsonWithTimeout(url, ms = 6000) {
+async function fetchJsonWithTimeout(url, ms = 6500) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
   try {
@@ -87,7 +87,7 @@ async function fetchJsonWithTimeout(url, ms = 6000) {
       },
     });
     if (!resp.ok) return null;
-    return await resp.json();
+    return await resp.json().catch(() => null);
   } catch {
     return null;
   } finally {
@@ -110,9 +110,10 @@ async function resolveImdbId(rawId, stremioType) {
 
   const extUrl = `https://api.themoviedb.org/3/${mediaType}/${tmdbId}/external_ids?api_key=${TMDB_API_KEY}`;
   const data = await fetchJsonWithTimeout(extUrl, 5000);
-  const imdbId = data && typeof data.imdb_id === 'string' && data.imdb_id.startsWith('tt')
-    ? data.imdb_id
-    : '';
+  const imdbId =
+    data && typeof data.imdb_id === 'string' && data.imdb_id.startsWith('tt')
+      ? data.imdb_id
+      : '';
 
   if (imdbId) {
     subtitleCache.set(cacheKey, imdbId, TTL_6H);
@@ -121,37 +122,53 @@ async function resolveImdbId(rawId, stremioType) {
 }
 
 export async function fetchSubtitlesForMedia({ stremioType, imdbId, season, episode, preferredLangs = [] }) {
-  const resolvedId = await resolveImdbId(imdbId, stremioType);
-  if (!resolvedId || !resolvedId.startsWith('tt')) return [];
+  const rawStr = String(imdbId || '').trim();
+  const resolvedId = await resolveImdbId(rawStr, stremioType);
+  const tmdbNum = rawStr.startsWith('tmdb:') ? rawStr.split(':')[1] : '';
+  const queryId = resolvedId && resolvedId.startsWith('tt') ? resolvedId : tmdbNum;
+
+  if (!queryId) return [];
 
   const resourceType = stremioType === 'series' ? 'series' : 'movie';
-  const hasEpisode = resourceType === 'series' && season != null && episode != null && !Number.isNaN(Number(season)) && !Number.isNaN(Number(episode));
-  const lookupId = hasEpisode ? `${resolvedId}:${Number(season)}:${Number(episode)}` : resolvedId;
+  const hasEpisode =
+    resourceType === 'series' &&
+    season != null &&
+    episode != null &&
+    !Number.isNaN(Number(season)) &&
+    !Number.isNaN(Number(episode));
 
-  const cacheKey = `subs:v3:${resourceType}:${lookupId}`;
+  const lookupId = hasEpisode ? `${queryId}:${Number(season)}:${Number(episode)}` : queryId;
+  const cacheKey = `subs:v4:${resourceType}:${lookupId}`;
   let subs = subtitleCache.get(cacheKey);
 
   if (!subs) {
-    const osUrl = `${OPENSUBS_V3_BASE}/${resourceType}/${lookupId}.json`;
+    const requests = [];
+
+    if (resolvedId && resolvedId.startsWith('tt')) {
+      const osLookup = hasEpisode
+        ? `${resolvedId}:${Number(season)}:${Number(episode)}`
+        : resolvedId;
+      requests.push(fetchJsonWithTimeout(`${OPENSUBS_V3_BASE}/${resourceType}/${osLookup}.json`, 6500));
+    } else {
+      requests.push(Promise.resolve(null));
+    }
+
     const wyzieUrl = hasEpisode
-      ? `${WYZIE_BASE}?id=${encodeURIComponent(resolvedId)}&season=${Number(season)}&episode=${Number(episode)}`
-      : `${WYZIE_BASE}?id=${encodeURIComponent(resolvedId)}`;
+      ? `${WYZIE_BASE}?id=${encodeURIComponent(queryId)}&season=${Number(season)}&episode=${Number(episode)}`
+      : `${WYZIE_BASE}?id=${encodeURIComponent(queryId)}`;
+    requests.push(fetchJsonWithTimeout(wyzieUrl, 6500));
 
-    const [osRes, wyzieRes] = await Promise.allSettled([
-      fetchJsonWithTimeout(osUrl, 6000),
-      fetchJsonWithTimeout(wyzieUrl, 6000),
-    ]);
-
+    const [osRes, wyzieRes] = await Promise.allSettled(requests);
     const combined = [];
     const seenUrls = new Set();
 
     const osData = osRes.status === 'fulfilled' ? osRes.value : null;
     if (osData && Array.isArray(osData.subtitles)) {
       for (const s of osData.subtitles) {
-        const subUrl = s?.url || s?.download_url;
+        const subUrl = s?.url || s?.download_url || s?.subDownloadLink;
         if (!subUrl || seenUrls.has(subUrl)) continue;
         seenUrls.add(subUrl);
-        const lang = normalizeLangCode(s.lang || s.language);
+        const lang = normalizeLangCode(s.lang || s.language || s.iso639);
         combined.push({
           id: String(s.id || `os-${lang}-${combined.length + 1}`),
           url: subUrl,
@@ -161,18 +178,22 @@ export async function fetchSubtitlesForMedia({ stremioType, imdbId, season, epis
     }
 
     const wyzieData = wyzieRes.status === 'fulfilled' ? wyzieRes.value : null;
-    if (Array.isArray(wyzieData)) {
-      for (const item of wyzieData) {
-        const subUrl = item?.url || item?.download_url;
-        if (!subUrl || seenUrls.has(subUrl)) continue;
-        seenUrls.add(subUrl);
-        const lang = normalizeLangCode(item.language || item.lang || item.iso);
-        combined.push({
-          id: String(item.id || `wyzie-${lang}-${combined.length + 1}`),
-          url: subUrl,
-          lang,
-        });
-      }
+    const wyzieList = Array.isArray(wyzieData)
+      ? wyzieData
+      : Array.isArray(wyzieData?.subtitles)
+      ? wyzieData.subtitles
+      : [];
+
+    for (const item of wyzieList) {
+      const subUrl = item?.url || item?.download_url || item?.file;
+      if (!subUrl || seenUrls.has(subUrl)) continue;
+      seenUrls.add(subUrl);
+      const lang = normalizeLangCode(item.language || item.lang || item.iso || item.langCode);
+      combined.push({
+        id: String(item.id || `wyzie-${lang}-${combined.length + 1}`),
+        url: subUrl,
+        lang,
+      });
     }
 
     subs = combined;
