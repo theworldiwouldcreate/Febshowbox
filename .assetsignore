@@ -1,0 +1,12 @@
+node_modules/
+.git/
+package.json
+package-lock.json
+bun.lock
+wrangler.jsonc
+worker.js
+showbox.js
+fetcher.js
+crypto.js
+formatters.js
+manifest.js
