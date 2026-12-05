@@ -27,6 +27,19 @@ function getBaseUrl(request) {
   return `${u.protocol}//${u.host}`;
 }
 
+function parseMediaId(rawId) {
+  const idParts = String(rawId || '').split(':');
+  const isTmdb = String(rawId || '').startsWith('tmdb:');
+  const mediaLookupId = isTmdb ? `${idParts[0]}:${idParts[1]}` : idParts[0];
+  const seasonStr = isTmdb ? idParts[2] : idParts[1];
+  const episodeStr = isTmdb ? idParts[3] : idParts[2];
+  return {
+    mediaLookupId,
+    season: seasonStr != null && seasonStr !== '' ? Number(seasonStr) : null,
+    episode: episodeStr != null && episodeStr !== '' ? Number(episodeStr) : null,
+  };
+}
+
 export default {
   async fetch(request, env) {
     if (request.method === 'OPTIONS') {
@@ -89,10 +102,7 @@ export default {
       if (cfg && rest[0] === 'stream' && rest.length >= 3) {
         const stremioType = rest[1];
         const rawId = decodeURIComponent(rest.slice(2).join('/').replace(/\.json$/i, ''));
-        const idParts = rawId.split(':');
-        const imdbId = rawId.startsWith('tt') ? idParts[0] : '';
-        const seasonStr = rawId.startsWith('tmdb:') ? idParts[2] : idParts[1];
-        const episodeStr = rawId.startsWith('tmdb:') ? idParts[3] : idParts[2];
+        const { mediaLookupId, season, episode } = parseMediaId(rawId);
 
         const [{ streams, cleanTitle, debug }, subtitles] = await Promise.all([
           resolveShowboxStreams({
@@ -101,12 +111,12 @@ export default {
             token: cfg.t,
             playbackMode: cfg.playbackMode || 'both',
           }),
-          cfg.includeSubs && imdbId
+          cfg.includeSubs
             ? fetchSubtitlesForMedia({
                 stremioType,
-                imdbId,
-                season: seasonStr ? Number(seasonStr) : null,
-                episode: episodeStr ? Number(episodeStr) : null,
+                imdbId: mediaLookupId,
+                season,
+                episode,
                 preferredLangs: cfg.preferredLangs || [],
               })
             : Promise.resolve([]),
@@ -149,20 +159,15 @@ export default {
       if (cfg && rest[0] === 'subtitles' && rest.length >= 3) {
         const stremioType = rest[1];
         const rawId = decodeURIComponent(rest.slice(2).join('/').replace(/\.json$/i, ''));
-        const idParts = rawId.split(':');
-        const imdbId = rawId.startsWith('tt') ? idParts[0] : '';
-        const seasonStr = rawId.startsWith('tmdb:') ? idParts[2] : idParts[1];
-        const episodeStr = rawId.startsWith('tmdb:') ? idParts[3] : idParts[2];
+        const { mediaLookupId, season, episode } = parseMediaId(rawId);
 
-        const subs = imdbId
-          ? await fetchSubtitlesForMedia({
-              stremioType,
-              imdbId,
-              season: seasonStr ? Number(seasonStr) : null,
-              episode: episodeStr ? Number(episodeStr) : null,
-              preferredLangs: cfg.preferredLangs || [],
-            })
-          : [];
+        const subs = await fetchSubtitlesForMedia({
+          stremioType,
+          imdbId: mediaLookupId,
+          season,
+          episode,
+          preferredLangs: cfg.preferredLangs || [],
+        });
 
         return jsonResp({
           subtitles: subs.map((s, idx) => ({
