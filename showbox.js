@@ -3,6 +3,10 @@ import CryptoJS from 'crypto-js';
 const TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 const DEFAULT_API_BASE = 'https://id-mapping-api-showbox-proxy.hf.space/api/media';
+const FALLBACK_SHOWBOX_APIS = [
+  'https://showbox.shegu.net/api/api_client/index/',
+  'https://mbpapi.tv/api/api_client/index/',
+];
 
 const WORKING_HEADERS = {
   'User-Agent':
@@ -38,7 +42,7 @@ function resolveUiToken(rawToken = '') {
         }
       }
     } catch {
-      // Fall back to raw token if not a 3DES-wrapped payload
+      // Fall back to raw token
     }
   }
 
@@ -138,6 +142,7 @@ async function resolveTmdbDetails(rawId, stremioType) {
   const mediaType = stremioType === 'series' ? 'tv' : 'movie';
   const endpoint = mediaType === 'tv' ? 'tv' : 'movie';
   let tmdbId = null;
+  let imdbId = rawId.startsWith('tt') ? rawId : null;
 
   if (rawId.startsWith('tmdb:')) {
     tmdbId = rawId.split(':')[1];
@@ -159,7 +164,7 @@ async function resolveTmdbDetails(rawId, stremioType) {
   }
 
   if (!tmdbId) {
-    return { tmdbId: null, mediaType, title: rawId, year: null };
+    return { tmdbId: null, imdbId, mediaType, title: rawId, year: null };
   }
 
   try {
@@ -170,9 +175,9 @@ async function resolveTmdbDetails(rawId, stremioType) {
     const title = (mediaType === 'tv' ? data.name : data.title) || `TMDB ID ${tmdbId}`;
     const releaseDate = mediaType === 'tv' ? data.first_air_date : data.release_date;
     const year = releaseDate ? parseInt(releaseDate.split('-')[0], 10) : null;
-    return { tmdbId, mediaType, title, year };
+    return { tmdbId, imdbId, mediaType, title, year };
   } catch {
-    return { tmdbId, mediaType, title: `TMDB ID ${tmdbId}`, year: null };
+    return { tmdbId, imdbId, mediaType, title: `TMDB ID ${tmdbId}`, year: null };
   }
 }
 
@@ -281,9 +286,8 @@ async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, u
 function processShowBoxResponse(data, mediaInfo, mediaType, seasonNum, episodeNum) {
   const streams = [];
   try {
-    if (!data || !data.success || !Array.isArray(data.versions) || data.versions.length === 0) {
-      return streams;
-    }
+    if (!data) return streams;
+    const payload = data.data && typeof data.data === 'object' ? data.data : data;
 
     let streamTitle = mediaInfo.title || 'Unknown Title';
     if (mediaInfo.year) streamTitle += ` (${mediaInfo.year})`;
@@ -292,30 +296,95 @@ function processShowBoxResponse(data, mediaInfo, mediaType, seasonNum, episodeNu
       if (mediaInfo.year) streamTitle += ` (${mediaInfo.year})`;
     }
 
-    data.versions.forEach((version) => {
-      const versionName = version.name || `${streamTitle}.mkv`;
-      const versionSize = version.size || '';
-      if (Array.isArray(version.links)) {
-        version.links.forEach((link) => {
-          if (!link.url) return;
-          const rawQ = String(link.quality || '').toUpperCase();
-          const isOrg = rawQ === 'ORG' || rawQ === 'ORIGINAL' || rawQ.includes('ORG');
-          const quality = isOrg ? 'ORG' : normalizeQuality(link.quality || versionName);
-          const isHls = String(link.url).includes('.m3u8');
+    if (Array.isArray(payload.versions) && payload.versions.length > 0) {
+      payload.versions.forEach((version) => {
+        const versionName = version.name || `${streamTitle}.mkv`;
+        const versionSize = version.size || '';
+        if (Array.isArray(version.links)) {
+          version.links.forEach((link) => {
+            if (!link.url) return;
+            const rawQ = String(link.quality || '').toUpperCase();
+            const isOrg = rawQ === 'ORG' || rawQ === 'ORIGINAL' || rawQ.includes('ORG');
+            const quality = isOrg ? 'ORG' : normalizeQuality(link.quality || versionName);
+            const isHls = String(link.url).includes('.m3u8');
 
-          streams.push({
-            url: link.url,
-            filename: link.filename || versionName,
-            quality,
-            isOrg,
-            isHls,
-            size: cleanSizeLabel(link.size || versionSize),
+            streams.push({
+              url: link.url,
+              filename: link.filename || versionName,
+              quality,
+              isOrg,
+              isHls,
+              size: cleanSizeLabel(link.size || versionSize),
+            });
           });
-        });
-      }
-    });
+        }
+      });
+    }
+
+    const altList = Array.isArray(payload.list)
+      ? payload.list
+      : Array.isArray(payload.links)
+      ? payload.links
+      : Array.isArray(payload.streams)
+      ? payload.streams
+      : [];
+
+    for (const item of altList) {
+      const linkUrl = item.url || item.down_url || item.link || item.m3u8_url || item.stream_url;
+      if (!linkUrl) continue;
+      const fname = item.filename || item.name || item.title || `${streamTitle}.mp4`;
+      const rawQ = String(item.quality || item.res || '').toUpperCase();
+      const isOrg = rawQ === 'ORG' || rawQ === 'ORIGINAL' || Boolean(item.is_org);
+      const quality = isOrg ? 'ORG' : normalizeQuality(rawQ || fname);
+      const isHls = Boolean(item.is_hls) || String(linkUrl).includes('.m3u8');
+
+      streams.push({
+        url: linkUrl,
+        filename: fname,
+        quality,
+        isOrg,
+        isHls,
+        size: cleanSizeLabel(item.size || item.file_size),
+      });
+    }
   } catch {
-    // Ignore malformed version payload
+    // Ignore malformed payload
+  }
+  return streams;
+}
+
+async function fetchFallbackShowbox(mediaInfo, seasonNum, episodeNum, uiToken) {
+  const streams = [];
+  const isTv = mediaInfo.mediaType === 'tv';
+  const cookie = uiToken.startsWith('ui=') ? uiToken.slice(3) : uiToken;
+
+  for (const apiBase of FALLBACK_SHOWBOX_APIS) {
+    try {
+      const params = new URLSearchParams({
+        module: isTv ? 'TV_detail' : 'Movie_detail',
+        ...(mediaInfo.imdbId ? { imdb_id: mediaInfo.imdbId } : { tmdb_id: String(mediaInfo.tmdbId) }),
+        ...(isTv ? { season: String(seasonNum || 1), episode: String(episodeNum || 1) } : {}),
+      });
+      const resp = await fetch(apiBase, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': WORKING_HEADERS['User-Agent'],
+          Cookie: `ui=${cookie}`,
+        },
+        body: params,
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json().catch(() => null);
+      if (!data) continue;
+      const parsed = processShowBoxResponse(data, mediaInfo, mediaInfo.mediaType, seasonNum, episodeNum);
+      if (parsed.length > 0) {
+        streams.push(...parsed);
+        break;
+      }
+    } catch {
+      // Try next fallback host
+    }
   }
   return streams;
 }
@@ -333,7 +402,7 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
   const episodeNum = Number(isTmdb ? parts[3] : parts[2]) || null;
 
   const mediaInfo = await resolveTmdbDetails(baseId, stremioType);
-  if (!mediaInfo.tmdbId) {
+  if (!mediaInfo.tmdbId && !mediaInfo.imdbId) {
     return { streams: [], cleanTitle: mediaInfo.title };
   }
 
@@ -344,27 +413,29 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
     cleanTitle = `${mediaInfo.title} (${mediaInfo.year})`;
   }
 
-  const proxyUrl =
-    mediaInfo.mediaType === 'tv' && seasonNum && episodeNum
-      ? `${DEFAULT_API_BASE}/tv/${mediaInfo.tmdbId}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(uiToken)}`
-      : `${DEFAULT_API_BASE}/movie/${mediaInfo.tmdbId}?cookie=${encodeURIComponent(uiToken)}`;
-
   let showboxId = null;
   let streams = [];
 
-  try {
-    const response = await fetch(proxyUrl, { headers: WORKING_HEADERS });
-    if (response.ok) {
-      const data = await response.json();
-      streams = processShowBoxResponse(data, mediaInfo, mediaInfo.mediaType, seasonNum, episodeNum);
-      if (data.id || data.mid) {
-        showboxId = data.id || data.mid;
-      } else if (data.data && (data.data.id || data.data.mid)) {
-        showboxId = data.data.id || data.data.mid;
+  if (mediaInfo.tmdbId) {
+    const proxyUrl =
+      mediaInfo.mediaType === 'tv' && seasonNum && episodeNum
+        ? `${DEFAULT_API_BASE}/tv/${mediaInfo.tmdbId}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(uiToken)}`
+        : `${DEFAULT_API_BASE}/movie/${mediaInfo.tmdbId}?cookie=${encodeURIComponent(uiToken)}`;
+
+    try {
+      const response = await fetch(proxyUrl, { headers: WORKING_HEADERS });
+      if (response.ok) {
+        const data = await response.json();
+        streams = processShowBoxResponse(data, mediaInfo, mediaInfo.mediaType, seasonNum, episodeNum);
+        if (data.id || data.mid) {
+          showboxId = data.id || data.mid;
+        } else if (data.data && (data.data.id || data.data.mid)) {
+          showboxId = data.data.id || data.data.mid;
+        }
       }
+    } catch {
+      // Proxy lookup failed
     }
-  } catch {
-    // Proxy lookup failed
   }
 
   if (showboxId) {
@@ -386,11 +457,18 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
     }
   }
 
+  if (streams.length === 0) {
+    streams = await fetchFallbackShowbox(mediaInfo, seasonNum, episodeNum, uiToken);
+  }
+
   const filtered = streams.filter((s) => {
     if (playbackMode === 'direct') return s.isOrg || !s.isHls;
     if (playbackMode === 'experimental-hls') return s.isHls || !s.isOrg;
     return true;
   });
 
-  return { streams: filtered, cleanTitle };
+  return {
+    streams: filtered.length > 0 ? filtered : streams,
+    cleanTitle,
+  };
 }
