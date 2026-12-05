@@ -94,7 +94,7 @@ export default {
         const seasonStr = rawId.startsWith('tmdb:') ? idParts[2] : idParts[1];
         const episodeStr = rawId.startsWith('tmdb:') ? idParts[3] : idParts[2];
 
-        const [{ streams, cleanTitle }, subtitles] = await Promise.all([
+        const [{ streams, cleanTitle, debug }, subtitles] = await Promise.all([
           resolveShowboxStreams({
             stremioId: rawId,
             stremioType,
@@ -130,6 +130,18 @@ export default {
             },
           };
         });
+
+        if (formatted.length === 0) {
+          return jsonResp({
+            streams: [
+              {
+                name: '⚠️ FebShow Debug',
+                title: `No streams returned\n${debug || rawId}`,
+                url: 'https://febbox.com',
+              },
+            ],
+          });
+        }
 
         return jsonResp({ streams: formatted });
       }
