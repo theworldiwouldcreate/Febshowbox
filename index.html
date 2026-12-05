@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FebShow — Stremio &amp; Nuvio Addon Configurator</title>
+  <link rel="icon" type="image/png" href="/logo.png" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <main class="container">
+    <header class="header">
+      <img src="/logo.png" alt="FebShow Logo" class="logo" onerror="this.style.display='none'" />
+      <div class="header-text">
+        <h1 class="wordmark" aria-label="FebShow">
+          <span class="c-green">F</span><span class="c-yellow">e</span><span class="c-blue">b</span><span class="c-red">Show</span>
+        </h1>
+        <p class="subtitle">
+          High-speed Stremio &amp; Nuvio addon with <strong>5★–1★</strong> quality formatters &amp; auto-matched subtitles — hosted free on Cloudflare.
+        </p>
+      </div>
+    </header>
+
+    <div class="color-bar" aria-hidden="true">
+      <span class="bar-green"></span>
+      <span class="bar-yellow"></span>
+      <span class="bar-blue"></span>
+      <span class="bar-red"></span>
+    </div>
+
+    <section class="card card-green">
+      <div class="card-head">
+        <span class="step-pill pill-green">1</span>
+        <div>
+          <h2>FebBox UI Cookie Key</h2>
+          <p class="muted">Masked with password dots, AES-256-GCM encrypted in your install link, and never logged.</p>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label for="tokenInput">FebBox <code>ui</code> Cookie Value</label>
+        <div class="password-row">
+          <input
+            id="tokenInput"
+            type="password"
+            placeholder="••••••••••••••••••••••••••••••••"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" id="toggleTokenBtn" class="btn-ghost" aria-label="Show or hide key">Show</button>
+        </div>
+
+        <div class="key-actions">
+          <button type="button" id="checkKeyBtn" class="btn-outline-green">Check Key &amp; Quota</button>
+          <span id="keyStatus" class="status-badge hidden"></span>
+        </div>
+      </div>
+
+      <div class="field-group">
+        <label for="labelInput">Custom Addon Label <span class="muted">(optional)</span></label>
+        <input id="labelInput" type="text" placeholder="e.g. RUVI or MATT" maxlength="24" autocomplete="off" />
+      </div>
+
+      <details class="help-box">
+        <summary>How to get your FebBox <code>ui</code> cookie</summary>
+        <ol>
+          <li>Sign in at <a href="https://www.febbox.com" target="_blank" rel="noopener noreferrer">febbox.com</a>.</li>
+          <li>Open DevTools (<code>F12</code> or Right-Click → <strong>Inspect</strong>) → <strong>Application</strong> (or <strong>Storage</strong>) → <strong>Cookies</strong>.</li>
+          <li>Copy the value of the cookie named <code>ui</code> (or an encrypted <code>eyJ…</code> token) and paste it above.</li>
+        </ol>
+      </details>
+    </section>
+
+    <section class="card card-yellow">
+      <div class="card-head">
+        <span class="step-pill pill-yellow">2</span>
+        <div>
+          <h2>Stream Formatter &amp; Star Tiers</h2>
+          <p class="muted">Pick a card style with star ratings from <strong>5★ ORG</strong> down to <strong>1★ 360p</strong>.</p>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <div class="field-group">
+          <label for="formatterSelect">Select Card Formatter</label>
+          <select id="formatterSelect">
+            <optgroup label="★ Star-Tiered Formatters">
+              <option value="star-tiers" selected>⭐ Star Rating Tiers (5★ ORG → 1★ 360p)</option>
+              <option value="star-cinema">🎬 Star Cinema Pro (5★ + Full Badges)</option>
+              <option value="star-compact">✨ Star Compact (Stars + Resolution)</option>
+              <option value="aiostreams">⚡ AIOStreams / Debrid Pro</option>
+            </optgroup>
+            <optgroup label="Clean Formatters">
+              <option value="standard">Standard (Clean Title + Metadata)</option>
+              <option value="balanced">Balanced (Title + Resolution)</option>
+              <option value="minimal">Minimal (Resolution Only)</option>
+              <option value="detailed">Detailed (Header + Filename)</option>
+            </optgroup>
+            <optgroup label="OTT &amp; Card Formatters">
+              <option value="pawplay">PawPlay OTT Style</option>
+              <option value="nexus">Core Nexus Uniform</option>
+              <option value="rb3">RB3 Clean V4</option>
+              <option value="cinema">Cinema Card</option>
+            </optgroup>
+          </select>
+        </div>
+
+        <div class="field-group">
+          <label for="playbackSelect">Playback Link Type</label>
+          <select id="playbackSelect">
+            <option value="both" selected>Both (Direct ORG + All Resolutions)</option>
+            <option value="direct">Direct ORG Files Only (5★)</option>
+            <option value="experimental-hls">Transcoded Resolutions Only (4K–360p)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="preview-panel">
+        <div class="preview-header">
+          <span class="preview-badge">Live Stremio Stream Preview</span>
+          <span class="muted">ORG = 5★ • 4K = 4★ • 1080p = 3★ • 720p = 2★ • 360p = 1★</span>
+        </div>
+        <div id="previewList" class="preview-grid"></div>
+      </div>
+    </section>
+
+    <section class="card card-blue">
+      <div class="card-head">
+        <span class="step-pill pill-blue">3</span>
+        <div>
+          <h2>Synchronized Subtitles</h2>
+          <p class="muted">Automatically attaches matched subtitles for the exact movie or TV episode alongside every stream.</p>
+        </div>
+      </div>
+
+      <label class="checkbox-row">
+        <input type="checkbox" id="subsToggle" checked />
+        <span>Attach matching movie &amp; episode subtitles automatically</span>
+      </label>
+
+      <div id="langChoices" class="lang-pills">
+        <label class="pill-check"><input type="checkbox" value="eng" checked /> English</label>
+        <label class="pill-check"><input type="checkbox" value="tel" checked /> Telugu</label>
+        <label class="pill-check"><input type="checkbox" value="hin" checked /> Hindi</label>
+        <label class="pill-check"><input type="checkbox" value="tam" checked /> Tamil</label>
+        <label class="pill-check"><input type="checkbox" value="spa" /> Spanish</label>
+        <label class="pill-check"><input type="checkbox" value="kor" /> Korean</label>
+        <label class="pill-check"><input type="checkbox" value="jpn" /> Japanese</label>
+      </div>
+      <p class="hint">Leave your preferred languages checked (or uncheck all to include top available languages).</p>
+    </section>
+
+    <section class="card card-red">
+      <div class="card-head">
+        <span class="step-pill pill-red">4</span>
+        <div>
+          <h2>Generate &amp; Install Addon</h2>
+          <p class="muted">Creates your encrypted personal manifest URL for Stremio, Nuvio, or AIOStreams.</p>
+        </div>
+      </div>
+
+      <button type="button" id="generateBtn" class="btn-primary-red">Generate FebShow Addon Link</button>
+      <p id="genError" class="error-text hidden"></p>
+
+      <div id="resultBox" class="result-area hidden">
+        <label for="manifestOutput">Your Encrypted Manifest URL</label>
+        <div class="url-row">
+          <input id="manifestOutput" type="text" readonly />
+          <button type="button" id="copyBtn" class="btn-outline-blue">Copy URL</button>
+        </div>
+        <a id="stremioInstallBtn" href="#" class="btn-install-green">Open &amp; Install in Stremio</a>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span>FebShow Addon • Cloudflare Workers Edition</span>
+    </footer>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
