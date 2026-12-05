@@ -83,11 +83,13 @@ async function fetchJsonWithTimeout(url, ms = 6500) {
       signal: controller.signal,
       headers: {
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        Accept: 'application/json',
+        Accept: 'application/json, text/plain, */*',
       },
     });
     if (!resp.ok) return null;
-    return await resp.json().catch(() => null);
+    const text = await resp.text();
+    if (!text) return null;
+    return JSON.parse(text);
   } catch {
     return null;
   } finally {
@@ -138,7 +140,7 @@ export async function fetchSubtitlesForMedia({ stremioType, imdbId, season, epis
     !Number.isNaN(Number(episode));
 
   const lookupId = hasEpisode ? `${queryId}:${Number(season)}:${Number(episode)}` : queryId;
-  const cacheKey = `subs:v4:${resourceType}:${lookupId}`;
+  const cacheKey = `subs:v5:${resourceType}:${lookupId}`;
   let subs = subtitleCache.get(cacheKey);
 
   if (!subs) {
@@ -223,5 +225,6 @@ export async function fetchSubtitlesForMedia({ stremioType, imdbId, season, epis
     if (filtered.length >= 24) break;
   }
 
+  // If preferred regional languages had no matches in the fetched list, still return available subs rather than nothing
   return filtered.length > 0 ? filtered : sorted.slice(0, 16);
 }
