@@ -1,6 +1,6 @@
 import { resolveShowboxStreams } from './showbox.js';
 
-const UPSTREAM_BUDGET_MS = 15000;
+const UPSTREAM_BUDGET_MS = 35000;
 
 export async function resolveStreamsFast(params) {
   let timer;
