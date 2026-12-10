@@ -133,23 +133,26 @@ export default {
         const stremioType = rest[1];
         const { rawId, mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
 
-        const [{ streams, cleanTitle, debug }, subtitles] = await Promise.all([
-          resolveStreamsFast({
-            stremioId: rawId,
-            stremioType,
-            token: cfg.t,
-            playbackMode: cfg.playbackMode || 'both',
-          }),
-          cfg.includeSubs
-            ? fetchSubtitlesForMedia({
-                stremioType,
-                imdbId: mediaLookupId,
-                season,
-                episode,
-                preferredLangs: cfg.preferredLangs || [],
-              })
-            : Promise.resolve([]),
-        ]);
+        // 1. Resolve ShowBox streams first without waiting on subtitles
+        const { streams, cleanTitle, debug } = await resolveStreamsFast({
+          stremioId: rawId,
+          stremioType,
+          token: cfg.t,
+          playbackMode: cfg.playbackMode || 'both',
+        });
+
+        // 2. Warm subtitles in the background so /subtitles hits a warm cache
+        if (cfg.includeSubs && ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(
+            fetchSubtitlesForMedia({
+              stremioType,
+              imdbId: mediaLookupId,
+              season,
+              episode,
+              preferredLangs: cfg.preferredLangs || [],
+            }).catch(() => [])
+          );
+        }
 
         const sorted = sortStreamsByStarTier(streams);
         const formatted = sorted.map((s) => {
@@ -157,7 +160,7 @@ export default {
             formatter: cfg.formatter || DEFAULT_FORMATTER,
             cleanTitle,
             addonLabel: cfg.label || '',
-            subtitles,
+            subtitles: [],
           });
           return {
             name: card.name,
