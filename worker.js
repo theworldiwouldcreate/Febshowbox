@@ -5,7 +5,8 @@ import {
   encodeConfigToken,
   decodeConfigToken,
 } from './crypto.js';
-import { validateFebboxToken, resolveShowboxStreams } from './showbox.js';
+import { validateFebboxToken } from './showbox.js';
+import { resolveStreamsFast } from './fast_resolver.js';
 import { formatStreamCard, sortStreamsByStarTier, DEFAULT_FORMATTER } from './formatters.js';
 import { fetchSubtitlesForMedia } from './fetcher.js';
 
@@ -15,10 +16,16 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 
-function jsonResp(data, status = 200) {
+const STREAM_CACHE_TTL_SEC = 20 * 60;
+
+function jsonResp(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'Content-Type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      ...CORS_HEADERS,
+      ...extraHeaders,
+    },
   });
 }
 
@@ -28,10 +35,8 @@ function getBaseUrl(request) {
 }
 
 function extractAddonIdAndEpisode(restSegments) {
-  // restSegments after configToken: ['subtitles' | 'stream', type, ...idAndOptionalExtra]
   const rawJoined = decodeURIComponent(restSegments.slice(2).join('/'));
   const withoutJson = rawJoined.replace(/\.json$/i, '');
-  // If Nuvio appends /extra.json like /tt123:1:1/search=...
   const idPart = withoutJson.split('/')[0];
   const parts = idPart.split(':');
   const isTmdb = idPart.startsWith('tmdb:');
@@ -42,13 +47,19 @@ function extractAddonIdAndEpisode(restSegments) {
   return {
     rawId: idPart,
     mediaLookupId,
-    season: seasonStr != null && seasonStr !== '' && !Number.isNaN(Number(seasonStr)) ? Number(seasonStr) : null,
-    episode: episodeStr != null && episodeStr !== '' && !Number.isNaN(Number(episodeStr)) ? Number(episodeStr) : null,
+    season:
+      seasonStr != null && seasonStr !== '' && !Number.isNaN(Number(seasonStr))
+        ? Number(seasonStr)
+        : null,
+    episode:
+      episodeStr != null && episodeStr !== '' && !Number.isNaN(Number(episodeStr))
+        ? Number(episodeStr)
+        : null,
   };
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -82,7 +93,9 @@ export default {
           formatter: body.formatter || DEFAULT_FORMATTER,
           playbackMode: body.playbackMode || 'both',
           includeSubs: body.includeSubs !== false,
-          preferredLangs: Array.isArray(body.preferredLangs) ? body.preferredLangs : ['eng', 'tel', 'hin'],
+          preferredLangs: Array.isArray(body.preferredLangs)
+            ? body.preferredLangs
+            : ['eng', 'tel', 'hin'],
         },
         secret
       );
@@ -107,11 +120,21 @@ export default {
       }
 
       if (cfg && rest[0] === 'stream' && rest.length >= 3) {
+        const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
+        const cacheKey = new Request(url.toString(), { method: 'GET' });
+
+        if (edgeCache) {
+          const cached = await edgeCache.match(cacheKey);
+          if (cached) {
+            return cached;
+          }
+        }
+
         const stremioType = rest[1];
         const { rawId, mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
 
         const [{ streams, cleanTitle, debug }, subtitles] = await Promise.all([
-          resolveShowboxStreams({
+          resolveStreamsFast({
             stremioId: rawId,
             stremioType,
             token: cfg.t,
@@ -159,7 +182,17 @@ export default {
           });
         }
 
-        return jsonResp({ streams: formatted });
+        const response = jsonResp(
+          { streams: formatted },
+          200,
+          { 'Cache-Control': `public, max-age=${STREAM_CACHE_TTL_SEC}` }
+        );
+
+        if (edgeCache && ctx && typeof ctx.waitUntil === 'function') {
+          ctx.waitUntil(edgeCache.put(cacheKey, response.clone()));
+        }
+
+        return response;
       }
 
       if (cfg && rest[0] === 'subtitles' && rest.length >= 3) {
