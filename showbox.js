@@ -211,9 +211,9 @@ async function resolveStreamsFromShareKey(shareKey, mediaType, seasonNum, episod
     if (mediaType === 'movie') {
       fids = listRes.data.file_list;
     } else {
-      const seasonName = `season ${seasonNum}`;
+      const seasonPattern = new RegExp(`^season\\s*0?${seasonNum}$`, 'i');
       const seasonFolder = listRes.data.file_list.find(
-        (f) => f.file_name && f.file_name.toLowerCase() === seasonName
+        (f) => f.file_name && seasonPattern.test(f.file_name.trim())
       );
       if (!seasonFolder) return [];
 
@@ -329,6 +329,15 @@ function processShowBoxResponse(data, mediaInfo, mediaType, seasonNum, episodeNu
   return streams;
 }
 
+function applyPlaybackFilter(streams, playbackMode) {
+  const filtered = streams.filter((s) => {
+    if (playbackMode === 'direct') return s.isOrg || !s.isHls;
+    if (playbackMode === 'experimental-hls') return s.isHls || !s.isOrg;
+    return true;
+  });
+  return filtered.length > 0 ? filtered : streams;
+}
+
 export async function resolveShowboxStreams({
   stremioId,
   stremioType,
@@ -346,8 +355,15 @@ export async function resolveShowboxStreams({
   const baseId = isTmdb ? `${parts[0]}:${parts[1]}` : parts[0];
   const seasonNum = Number(isTmdb ? parts[2] : parts[1]) || null;
   const episodeNum = Number(isTmdb ? parts[3] : parts[2]) || null;
+  const mediaType = stremioType === 'series' ? 'tv' : 'movie';
+  const shareCacheKey = `share:${mediaType}:${baseId}`;
 
-  const mediaInfo = await resolveTmdbDetails(baseId, stremioType);
+  // Run TMDB lookup and KV shareKey lookup concurrently
+  const [mediaInfo, cachedShareKey] = await Promise.all([
+    resolveTmdbDetails(baseId, stremioType),
+    kv ? kv.get(shareCacheKey).catch(() => null) : Promise.resolve(null),
+  ]);
+
   if (!mediaInfo.tmdbId) {
     return { streams: [], cleanTitle: mediaInfo.title, debug: `TMDB not found for ${baseId}` };
   }
@@ -359,12 +375,23 @@ export async function resolveShowboxStreams({
     cleanTitle = `${mediaInfo.title} (${mediaInfo.year})`;
   }
 
-  const shareCacheKey = `share:${mediaInfo.mediaType}:${baseId}`;
-  let cachedShareKey = null;
-  if (kv) {
-    try {
-      cachedShareKey = await kv.get(shareCacheKey);
-    } catch {}
+  // Fast-path: if shareKey is already in KV, resolve directly from FebBox and skip the HF proxy completely
+  if (cachedShareKey) {
+    const directCachedStreams = await resolveStreamsFromShareKey(
+      cachedShareKey,
+      mediaInfo.mediaType,
+      seasonNum,
+      episodeNum,
+      uiToken
+    );
+    if (directCachedStreams.length > 0) {
+      const finalStreams = applyPlaybackFilter(directCachedStreams, playbackMode);
+      return {
+        streams: finalStreams,
+        cleanTitle,
+        debug: `tmdb=${mediaInfo.tmdbId} | proxy=kv-share-bypass (${cachedShareKey}) | total=${finalStreams.length}`,
+      };
+    }
   }
 
   const proxyUrl =
@@ -375,20 +402,6 @@ export async function resolveShowboxStreams({
   let showboxId = null;
   let streams = [];
   let proxyStatus = 'uncalled';
-
-  if (cachedShareKey) {
-    const directCachedStreams = await resolveStreamsFromShareKey(
-      cachedShareKey,
-      mediaInfo.mediaType,
-      seasonNum,
-      episodeNum,
-      uiToken
-    );
-    if (directCachedStreams.length > 0) {
-      streams.push(...directCachedStreams);
-      proxyStatus = 'kv-share-hit';
-    }
-  }
 
   try {
     const response = await fetch(proxyUrl, {
@@ -424,7 +437,7 @@ export async function resolveShowboxStreams({
       proxyStatus += ` (versions:${data.versions?.length || 0}, mid:${showboxId || 'none'})`;
     }
   } catch (e) {
-    proxyStatus = streams.length > 0 ? 'kv-share-hit' : `ERR: ${e.message}`;
+    proxyStatus = `ERR: ${e.message}`;
   }
 
   if (showboxId) {
@@ -448,13 +461,7 @@ export async function resolveShowboxStreams({
     }
   }
 
-  const filtered = streams.filter((s) => {
-    if (playbackMode === 'direct') return s.isOrg || !s.isHls;
-    if (playbackMode === 'experimental-hls') return s.isHls || !s.isOrg;
-    return true;
-  });
-
-  const finalStreams = filtered.length > 0 ? filtered : streams;
+  const finalStreams = applyPlaybackFilter(streams, playbackMode);
   return {
     streams: finalStreams,
     cleanTitle,
