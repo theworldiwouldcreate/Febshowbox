@@ -2,7 +2,7 @@ import CryptoJS from 'crypto-js';
 
 const TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
-const DEFAULT_API_BASE = 'https://id-mapping-api-showbox-proxy.hf.space/api/media';
+const DEFAULT_API_BASE = 'https://febbox-id-proxy.theworldiwouldcreate.workers.dev/api/media';
 const SHARE_MAP_TTL_SEC = 24 * 60 * 60;
 
 const BROWSER_UA =
@@ -358,7 +358,6 @@ export async function resolveShowboxStreams({
   const mediaType = stremioType === 'series' ? 'tv' : 'movie';
   const shareCacheKey = `share:${mediaType}:${baseId}`;
 
-  // Run TMDB lookup and KV shareKey lookup concurrently
   const [mediaInfo, cachedShareKey] = await Promise.all([
     resolveTmdbDetails(baseId, stremioType),
     kv ? kv.get(shareCacheKey).catch(() => null) : Promise.resolve(null),
@@ -375,7 +374,6 @@ export async function resolveShowboxStreams({
     cleanTitle = `${mediaInfo.title} (${mediaInfo.year})`;
   }
 
-  // Fast-path: if shareKey is already in KV, resolve directly from FebBox and skip the HF proxy completely
   if (cachedShareKey) {
     const directCachedStreams = await resolveStreamsFromShareKey(
       cachedShareKey,
