@@ -15,7 +15,8 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 
-const STREAM_CACHE_TTL_SEC = 20 * 60;
+const EDGE_CACHE_TTL_SEC = 20 * 60;      // 20 minutes on Cloudflare Edge
+const KV_CACHE_TTL_SEC = 6 * 60 * 60;    // 6 hours persistent in SHARE_MAP_KV
 
 function jsonResp(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -122,6 +123,7 @@ export default {
         const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
         const cacheKey = new Request(url.toString(), { method: 'GET' });
 
+        // 1. Fast Edge Cache check
         if (edgeCache) {
           const cached = await edgeCache.match(cacheKey);
           if (cached) {
@@ -131,13 +133,44 @@ export default {
 
         const stremioType = rest[1];
         const { rawId, mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
+        const kvKey = `streams:${stremioType}:${rawId}:${cfg.playbackMode || 'both'}`;
 
-        const { streams, cleanTitle, debug } = await resolveShowboxStreams({
-          stremioId: rawId,
-          stremioType,
-          token: cfg.t,
-          playbackMode: cfg.playbackMode || 'both',
-        });
+        // 2. Persistent Workers KV check (survives across edge nodes & redeploys)
+        let resolvedData = null;
+        if (env.SHARE_MAP_KV) {
+          try {
+            resolvedData = await env.SHARE_MAP_KV.get(kvKey, { type: 'json' });
+          } catch (_) {
+            resolvedData = null;
+          }
+        }
+
+        if (!resolvedData) {
+          const fresh = await resolveShowboxStreams({
+            stremioId: rawId,
+            stremioType,
+            token: cfg.t,
+            playbackMode: cfg.playbackMode || 'both',
+          });
+
+          if (fresh && Array.isArray(fresh.streams) && fresh.streams.length > 0) {
+            resolvedData = {
+              streams: fresh.streams,
+              cleanTitle: fresh.cleanTitle,
+              debug: fresh.debug,
+            };
+
+            if (env.SHARE_MAP_KV && ctx && typeof ctx.waitUntil === 'function') {
+              ctx.waitUntil(
+                env.SHARE_MAP_KV.put(kvKey, JSON.stringify(resolvedData), {
+                  expirationTtl: KV_CACHE_TTL_SEC,
+                }).catch(() => {})
+              );
+            }
+          } else {
+            resolvedData = fresh;
+          }
+        }
 
         if (cfg.includeSubs && ctx && typeof ctx.waitUntil === 'function') {
           ctx.waitUntil(
@@ -151,11 +184,11 @@ export default {
           );
         }
 
-        const sorted = sortStreamsByStarTier(streams);
+        const sorted = sortStreamsByStarTier(resolvedData.streams || []);
         const formatted = sorted.map((s) => {
           const card = formatStreamCard(s, {
             formatter: cfg.formatter || DEFAULT_FORMATTER,
-            cleanTitle,
+            cleanTitle: resolvedData.cleanTitle,
             addonLabel: cfg.label || '',
             subtitles: [],
           });
@@ -175,7 +208,7 @@ export default {
             streams: [
               {
                 name: '⚠️ FebShow Debug',
-                title: `No streams returned\n${debug || rawId}`,
+                title: `No streams returned\n${resolvedData.debug || rawId}`,
                 url: 'https://febbox.com',
               },
             ],
@@ -185,7 +218,7 @@ export default {
         const response = jsonResp(
           { streams: formatted },
           200,
-          { 'Cache-Control': `public, max-age=${STREAM_CACHE_TTL_SEC}` }
+          { 'Cache-Control': `public, max-age=${EDGE_CACHE_TTL_SEC}` }
         );
 
         if (edgeCache && ctx && typeof ctx.waitUntil === 'function') {
