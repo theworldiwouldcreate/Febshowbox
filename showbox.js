@@ -3,7 +3,8 @@ import CryptoJS from 'crypto-js';
 const TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 const DEFAULT_API_BASE = 'https://febbox-id-proxy.theworldiwouldcreate.workers.dev/api/media';
-const SHARE_MAP_TTL_SEC = 24 * 60 * 60;
+const SHARE_MAP_TTL_SEC = 7 * 24 * 60 * 60;
+const MID_MAP_TTL_SEC = 7 * 24 * 60 * 60;
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -357,15 +358,22 @@ export async function resolveShowboxStreams({
   const episodeNum = Number(isTmdb ? parts[3] : parts[2]) || null;
   const mediaType = stremioType === 'series' ? 'tv' : 'movie';
   const shareCacheKey = `share:${mediaType}:${baseId}`;
+  const midCacheKey = `mid:${mediaType}:${baseId}`;
 
-  const [mediaInfo, cachedShareKey] = await Promise.all([
+  const [mediaInfo, cachedShareKey, cachedMid] = await Promise.all([
     resolveTmdbDetails(baseId, stremioType),
     kv ? kv.get(shareCacheKey).catch(() => null) : Promise.resolve(null),
+    kv ? kv.get(midCacheKey).catch(() => null) : Promise.resolve(null),
   ]);
 
   if (!mediaInfo.tmdbId) {
     return { streams: [], cleanTitle: mediaInfo.title, debug: `TMDB not found for ${baseId}` };
   }
+
+  const canonicalMidKey = `mid:${mediaInfo.mediaType}:${mediaInfo.tmdbId}`;
+  const activeCachedMid =
+    cachedMid ||
+    (kv && canonicalMidKey !== midCacheKey ? await kv.get(canonicalMidKey).catch(() => null) : null);
 
   let cleanTitle = mediaInfo.title;
   if (mediaInfo.mediaType === 'tv' && seasonNum && episodeNum) {
@@ -374,6 +382,7 @@ export async function resolveShowboxStreams({
     cleanTitle = `${mediaInfo.title} (${mediaInfo.year})`;
   }
 
+  // 1. Direct FebBox share bypass when shareKey is already in KV
   if (cachedShareKey) {
     const directCachedStreams = await resolveStreamsFromShareKey(
       cachedShareKey,
@@ -392,12 +401,34 @@ export async function resolveShowboxStreams({
     }
   }
 
+  // 2. Direct FebBox share lookup via cached mid when shareKey is missing
+  if (activeCachedMid) {
+    const midBypassStreams = await extractFebBoxShare(
+      activeCachedMid,
+      mediaInfo.mediaType,
+      seasonNum,
+      episodeNum,
+      uiToken,
+      kv,
+      shareCacheKey
+    );
+    if (midBypassStreams.length > 0) {
+      const finalStreams = applyPlaybackFilter(midBypassStreams, playbackMode);
+      return {
+        streams: finalStreams,
+        cleanTitle,
+        debug: `tmdb=${mediaInfo.tmdbId} | proxy=kv-mid-bypass (mid:${activeCachedMid}) | total=${finalStreams.length}`,
+      };
+    }
+  }
+
+  // 3. Proxy lookup on cold miss
   const proxyUrl =
     mediaInfo.mediaType === 'tv' && seasonNum && episodeNum
       ? `${DEFAULT_API_BASE}/tv/${mediaInfo.tmdbId}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(uiToken)}`
       : `${DEFAULT_API_BASE}/movie/${mediaInfo.tmdbId}?cookie=${encodeURIComponent(uiToken)}`;
 
-  let showboxId = null;
+  let showboxId = activeCachedMid || null;
   let streams = [];
   let proxyStatus = 'uncalled';
 
@@ -427,10 +458,16 @@ export async function resolveShowboxStreams({
           }
         }
       }
-      if (data.id || data.mid) {
-        showboxId = data.id || data.mid;
-      } else if (data.data && (data.data.id || data.data.mid)) {
-        showboxId = data.data.id || data.data.mid;
+      const discoveredMid =
+        data.id || data.mid || data.data?.id || data.data?.mid || activeCachedMid || null;
+      if (discoveredMid) {
+        showboxId = String(discoveredMid);
+        if (kv) {
+          await Promise.all([
+            kv.put(midCacheKey, showboxId, { expirationTtl: MID_MAP_TTL_SEC }).catch(() => {}),
+            kv.put(canonicalMidKey, showboxId, { expirationTtl: MID_MAP_TTL_SEC }).catch(() => {}),
+          ]);
+        }
       }
       proxyStatus += ` (versions:${data.versions?.length || 0}, mid:${showboxId || 'none'})`;
     }
