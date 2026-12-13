@@ -1,9 +1,6 @@
-{
-  "name": "febshowbox",
-  "main": "worker.js",
-  "compatibility_date": "2026-04-01",
-  "assets": {
-    "directory": ".",
-    "binding": "ASSETS"
-  }
-}
+"kv_namespaces": [
+    {
+      "binding": "SHARE_MAP_KV",
+      "id": "7cdbf08a05f64f4ea2e53d3b3d17e404"
+    }
+  ]
