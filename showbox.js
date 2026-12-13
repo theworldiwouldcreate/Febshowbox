@@ -3,6 +3,8 @@ import CryptoJS from 'crypto-js';
 const TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 const DEFAULT_API_BASE = 'https://id-mapping-api-showbox-proxy.hf.space/api/media';
+const FETCH_TIMEOUT_MS = 18000;
+const SHARE_MAP_TTL_SEC = 24 * 60 * 60;
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -15,6 +17,11 @@ const FEBBOX_HEADERS = {
   Origin: 'https://www.febbox.com',
   'X-Requested-With': 'XMLHttpRequest',
 };
+
+function fetchWithTimeout(url, options = {}, timeoutMs = FETCH_TIMEOUT_MS) {
+  const signal = options.signal || AbortSignal.timeout(timeoutMs);
+  return fetch(url, { ...options, signal });
+}
 
 function resolveUiToken(rawToken = '') {
   let token = String(rawToken || '').trim();
@@ -103,12 +110,16 @@ export async function validateFebboxToken(token) {
   if (!clean) return { isValid: false, message: 'Missing FebBox ui token.' };
 
   try {
-    const resp = await fetch('https://www.febbox.com/console/user_info', {
-      headers: {
-        ...FEBBOX_HEADERS,
-        Cookie: `ui=${clean}`,
+    const resp = await fetchWithTimeout(
+      'https://www.febbox.com/console/user_info',
+      {
+        headers: {
+          ...FEBBOX_HEADERS,
+          Cookie: `ui=${clean}`,
+        },
       },
-    });
+      8000
+    );
     if (resp.ok) {
       const data = await resp.json().catch(() => null);
       if (data && (data.code === 1 || data.data)) {
@@ -140,7 +151,7 @@ async function resolveTmdbDetails(rawId, stremioType) {
   } else if (rawId.startsWith('tt')) {
     const findUrl = `${TMDB_BASE_URL}/find/${encodeURIComponent(rawId)}?api_key=${TMDB_API_KEY}&external_source=imdb_id`;
     try {
-      const resp = await fetch(findUrl);
+      const resp = await fetchWithTimeout(findUrl, {}, 8000);
       if (resp.ok) {
         const data = await resp.json();
         if (mediaType === 'tv' && data.tv_results?.length) {
@@ -156,7 +167,7 @@ async function resolveTmdbDetails(rawId, stremioType) {
 
   try {
     const url = `${TMDB_BASE_URL}/${endpoint}/${tmdbId}?api_key=${TMDB_API_KEY}`;
-    const response = await fetch(url);
+    const response = await fetchWithTimeout(url, {}, 8000);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     const title = (mediaType === 'tv' ? data.name : data.title) || `TMDB ID ${tmdbId}`;
@@ -195,22 +206,13 @@ function parseQualityHtmlBlocks(html, file, videoHeaders) {
   return results;
 }
 
-async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, uiToken) {
+async function resolveStreamsFromShareKey(shareKey, mediaType, seasonNum, episodeNum, uiToken) {
   const streams = [];
+  if (!shareKey) return streams;
+
   try {
-    const boxType = mediaType === 'tv' ? 2 : 1;
-    const sharePageUrl = `https://www.febbox.com/mbp/to_share_page?box_type=${boxType}&mid=${showboxId}&json=1`;
-    const shareRes = await fetch(sharePageUrl, { headers: FEBBOX_HEADERS }).then((r) =>
-      r.ok ? r.json().catch(() => null) : null
-    );
-    if (!shareRes || shareRes.code !== 1 || !shareRes.data) return [];
-
-    const shareLink = shareRes.data.share_link || shareRes.data.shareLink;
-    if (!shareLink) return [];
-    const shareKey = shareLink.split('/').pop();
-
     const listUrl = `https://www.febbox.com/file/file_share_list?share_key=${encodeURIComponent(shareKey)}`;
-    const listRes = await fetch(listUrl, { headers: FEBBOX_HEADERS }).then((r) =>
+    const listRes = await fetchWithTimeout(listUrl, { headers: FEBBOX_HEADERS }).then((r) =>
       r.ok ? r.json().catch(() => null) : null
     );
     if (!listRes || listRes.code !== 1 || !Array.isArray(listRes.data?.file_list)) return [];
@@ -226,7 +228,7 @@ async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, u
       if (!seasonFolder) return [];
 
       const seasonListUrl = `https://www.febbox.com/file/file_share_list?share_key=${encodeURIComponent(shareKey)}&parent_id=${seasonFolder.fid}&page=1`;
-      const seasonRes = await fetch(seasonListUrl, { headers: FEBBOX_HEADERS }).then((r) =>
+      const seasonRes = await fetchWithTimeout(seasonListUrl, { headers: FEBBOX_HEADERS }).then((r) =>
         r.ok ? r.json().catch(() => null) : null
       );
       if (!seasonRes || seasonRes.code !== 1 || !Array.isArray(seasonRes.data?.file_list)) return [];
@@ -250,22 +252,54 @@ async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, u
       'User-Agent': BROWSER_UA,
     };
 
-    for (const file of fids) {
-      const qualityUrl = `https://www.febbox.com/console/video_quality_list?fid=${file.fid}&share_key=${encodeURIComponent(shareKey)}`;
-      const qualityRes = await fetch(qualityUrl, {
-        headers: {
-          ...FEBBOX_HEADERS,
-          Cookie: `ui=${uiToken}`,
-        },
-      })
-        .then((r) => (r.ok ? r.json().catch(() => null) : null))
-        .catch(() => null);
+    const qualityChunks = await Promise.all(
+      fids.map(async (file) => {
+        const qualityUrl = `https://www.febbox.com/console/video_quality_list?fid=${file.fid}&share_key=${encodeURIComponent(shareKey)}`;
+        const qualityRes = await fetchWithTimeout(qualityUrl, {
+          headers: {
+            ...FEBBOX_HEADERS,
+            Cookie: `ui=${uiToken}`,
+          },
+        })
+          .then((r) => (r.ok ? r.json().catch(() => null) : null))
+          .catch(() => null);
 
-      if (!qualityRes || !qualityRes.html) continue;
-      streams.push(...parseQualityHtmlBlocks(qualityRes.html, file, videoHeaders));
+        if (!qualityRes || !qualityRes.html) return [];
+        return parseQualityHtmlBlocks(qualityRes.html, file, videoHeaders);
+      })
+    );
+
+    for (const chunk of qualityChunks) {
+      streams.push(...chunk);
     }
   } catch {}
+
   return streams;
+}
+
+async function extractFebBoxShare(showboxId, mediaType, seasonNum, episodeNum, uiToken, kv, shareCacheKey) {
+  try {
+    const boxType = mediaType === 'tv' ? 2 : 1;
+    const sharePageUrl = `https://www.febbox.com/mbp/to_share_page?box_type=${boxType}&mid=${showboxId}&json=1`;
+    const shareRes = await fetchWithTimeout(sharePageUrl, { headers: FEBBOX_HEADERS }).then((r) =>
+      r.ok ? r.json().catch(() => null) : null
+    );
+    if (!shareRes || shareRes.code !== 1 || !shareRes.data) return [];
+
+    const shareLink = shareRes.data.share_link || shareRes.data.shareLink;
+    if (!shareLink) return [];
+    const shareKey = shareLink.split('/').pop();
+
+    if (shareKey && kv && shareCacheKey) {
+      await kv
+        .put(shareCacheKey, shareKey, { expirationTtl: SHARE_MAP_TTL_SEC })
+        .catch(() => {});
+    }
+
+    return await resolveStreamsFromShareKey(shareKey, mediaType, seasonNum, episodeNum, uiToken);
+  } catch {
+    return [];
+  }
 }
 
 function processShowBoxResponse(data, mediaInfo, mediaType, seasonNum, episodeNum) {
@@ -305,7 +339,13 @@ function processShowBoxResponse(data, mediaInfo, mediaType, seasonNum, episodeNu
   return streams;
 }
 
-export async function resolveShowboxStreams({ stremioId, stremioType, token, playbackMode = 'both' }) {
+export async function resolveShowboxStreams({
+  stremioId,
+  stremioType,
+  token,
+  playbackMode = 'both',
+  kv = null,
+}) {
   const uiToken = resolveUiToken(token);
   if (!uiToken) {
     return { streams: [], cleanTitle: String(stremioId || ''), debug: 'No uiToken' };
@@ -329,6 +369,14 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
     cleanTitle = `${mediaInfo.title} (${mediaInfo.year})`;
   }
 
+  const shareCacheKey = `share:${mediaInfo.mediaType}:${baseId}`;
+  let cachedShareKey = null;
+  if (kv) {
+    try {
+      cachedShareKey = await kv.get(shareCacheKey);
+    } catch {}
+  }
+
   const proxyUrl =
     mediaInfo.mediaType === 'tv' && seasonNum && episodeNum
       ? `${DEFAULT_API_BASE}/tv/${mediaInfo.tmdbId}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(uiToken)}`
@@ -338,8 +386,23 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
   let streams = [];
   let proxyStatus = 'uncalled';
 
+  // If we already have a mapped shareKey for this show/movie, resolve FebBox share directly right away
+  if (cachedShareKey) {
+    const directCachedStreams = await resolveStreamsFromShareKey(
+      cachedShareKey,
+      mediaInfo.mediaType,
+      seasonNum,
+      episodeNum,
+      uiToken
+    );
+    if (directCachedStreams.length > 0) {
+      streams.push(...directCachedStreams);
+      proxyStatus = 'kv-share-hit';
+    }
+  }
+
   try {
-    const response = await fetch(proxyUrl, {
+    const response = await fetchWithTimeout(proxyUrl, {
       headers: {
         'User-Agent': BROWSER_UA,
         Accept: 'application/json',
@@ -348,7 +411,22 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
     proxyStatus = `HTTP ${response.status}`;
     if (response.ok) {
       const data = await response.json();
-      streams = processShowBoxResponse(data, mediaInfo, mediaInfo.mediaType, seasonNum, episodeNum);
+      const proxyStreams = processShowBoxResponse(
+        data,
+        mediaInfo,
+        mediaInfo.mediaType,
+        seasonNum,
+        episodeNum
+      );
+      if (proxyStreams.length > 0) {
+        const seen = new Set(streams.map((s) => s.url));
+        for (const ps of proxyStreams) {
+          if (!seen.has(ps.url)) {
+            streams.push(ps);
+            seen.add(ps.url);
+          }
+        }
+      }
       if (data.id || data.mid) {
         showboxId = data.id || data.mid;
       } else if (data.data && (data.data.id || data.data.mid)) {
@@ -357,7 +435,7 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
       proxyStatus += ` (versions:${data.versions?.length || 0}, mid:${showboxId || 'none'})`;
     }
   } catch (e) {
-    proxyStatus = `ERR: ${e.message}`;
+    proxyStatus = streams.length > 0 ? 'kv-share-hit (proxy timeout)' : `ERR: ${e.message}`;
   }
 
   if (showboxId) {
@@ -366,7 +444,9 @@ export async function resolveShowboxStreams({ stremioId, stremioType, token, pla
       mediaInfo.mediaType,
       seasonNum,
       episodeNum,
-      uiToken
+      uiToken,
+      kv,
+      shareCacheKey
     );
     if (directStreams.length > 0) {
       const seenUrls = new Set(streams.map((s) => s.url));
