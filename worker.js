@@ -15,8 +15,8 @@ const CORS_HEADERS = {
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 
-const EDGE_CACHE_TTL_SEC = 20 * 60;      // 20 minutes on Cloudflare Edge
-const KV_CACHE_TTL_SEC = 6 * 60 * 60;    // 6 hours persistent in SHARE_MAP_KV
+const EDGE_CACHE_TTL_SEC = 20 * 60;      // 20 minutes on Cloudflare Edge (0 Worker RAM)
+const KV_CACHE_TTL_SEC = 6 * 60 * 60;    // 6 hours persistent episode stream cache in SHARE_MAP_KV
 
 function jsonResp(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
@@ -75,6 +75,7 @@ async function resolveAndCacheEpisode({ env, stremioType, rawId, token, playback
     stremioType,
     token,
     playbackMode,
+    kv: env.SHARE_MAP_KV || null,
   });
 
   if (fresh && Array.isArray(fresh.streams) && fresh.streams.length > 0) {
@@ -179,7 +180,7 @@ export default {
           playbackMode,
         });
 
-        // Pre-warm next episode in KV in the background during playback
+        // Background next-episode pre-warm in KV
         if (
           stremioType === 'series' &&
           season != null &&
@@ -199,6 +200,7 @@ export default {
           );
         }
 
+        // Background subtitle pre-fetch so stream response isn't delayed
         if (cfg.includeSubs && ctx && typeof ctx.waitUntil === 'function') {
           ctx.waitUntil(
             fetchSubtitlesForMedia({
