@@ -58,6 +58,43 @@ function extractAddonIdAndEpisode(restSegments) {
   };
 }
 
+async function resolveAndCacheEpisode({ env, stremioType, rawId, token, playbackMode }) {
+  const kvKey = `streams:${stremioType}:${rawId}:${playbackMode}`;
+
+  if (env.SHARE_MAP_KV) {
+    try {
+      const existing = await env.SHARE_MAP_KV.get(kvKey, { type: 'json' });
+      if (existing && Array.isArray(existing.streams) && existing.streams.length > 0) {
+        return existing;
+      }
+    } catch (_) {}
+  }
+
+  const fresh = await resolveShowboxStreams({
+    stremioId: rawId,
+    stremioType,
+    token,
+    playbackMode,
+  });
+
+  if (fresh && Array.isArray(fresh.streams) && fresh.streams.length > 0) {
+    const payload = {
+      streams: fresh.streams,
+      cleanTitle: fresh.cleanTitle,
+      debug: fresh.debug,
+    };
+
+    if (env.SHARE_MAP_KV) {
+      await env.SHARE_MAP_KV.put(kvKey, JSON.stringify(payload), {
+        expirationTtl: KV_CACHE_TTL_SEC,
+      }).catch(() => {});
+    }
+    return payload;
+  }
+
+  return fresh;
+}
+
 export default {
   async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
@@ -123,7 +160,6 @@ export default {
         const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
         const cacheKey = new Request(url.toString(), { method: 'GET' });
 
-        // 1. Fast Edge Cache check
         if (edgeCache) {
           const cached = await edgeCache.match(cacheKey);
           if (cached) {
@@ -133,43 +169,34 @@ export default {
 
         const stremioType = rest[1];
         const { rawId, mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
-        const kvKey = `streams:${stremioType}:${rawId}:${cfg.playbackMode || 'both'}`;
+        const playbackMode = cfg.playbackMode || 'both';
 
-        // 2. Persistent Workers KV check (survives across edge nodes & redeploys)
-        let resolvedData = null;
-        if (env.SHARE_MAP_KV) {
-          try {
-            resolvedData = await env.SHARE_MAP_KV.get(kvKey, { type: 'json' });
-          } catch (_) {
-            resolvedData = null;
-          }
-        }
+        const resolvedData = await resolveAndCacheEpisode({
+          env,
+          stremioType,
+          rawId,
+          token: cfg.t,
+          playbackMode,
+        });
 
-        if (!resolvedData) {
-          const fresh = await resolveShowboxStreams({
-            stremioId: rawId,
-            stremioType,
-            token: cfg.t,
-            playbackMode: cfg.playbackMode || 'both',
-          });
-
-          if (fresh && Array.isArray(fresh.streams) && fresh.streams.length > 0) {
-            resolvedData = {
-              streams: fresh.streams,
-              cleanTitle: fresh.cleanTitle,
-              debug: fresh.debug,
-            };
-
-            if (env.SHARE_MAP_KV && ctx && typeof ctx.waitUntil === 'function') {
-              ctx.waitUntil(
-                env.SHARE_MAP_KV.put(kvKey, JSON.stringify(resolvedData), {
-                  expirationTtl: KV_CACHE_TTL_SEC,
-                }).catch(() => {})
-              );
-            }
-          } else {
-            resolvedData = fresh;
-          }
+        // Pre-warm next episode in KV in the background during playback
+        if (
+          stremioType === 'series' &&
+          season != null &&
+          episode != null &&
+          ctx &&
+          typeof ctx.waitUntil === 'function'
+        ) {
+          const nextRawId = `${mediaLookupId}:${season}:${episode + 1}`;
+          ctx.waitUntil(
+            resolveAndCacheEpisode({
+              env,
+              stremioType,
+              rawId: nextRawId,
+              token: cfg.t,
+              playbackMode,
+            }).catch(() => {})
+          );
         }
 
         if (cfg.includeSubs && ctx && typeof ctx.waitUntil === 'function') {
