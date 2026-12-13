@@ -5,8 +5,7 @@ import {
   encodeConfigToken,
   decodeConfigToken,
 } from './crypto.js';
-import { validateFebboxToken } from './showbox.js';
-import { resolveStreamsFast } from './fast_resolver.js';
+import { validateFebboxToken, resolveShowboxStreams } from './showbox.js';
 import { formatStreamCard, sortStreamsByStarTier, DEFAULT_FORMATTER } from './formatters.js';
 import { fetchSubtitlesForMedia } from './fetcher.js';
 
@@ -133,15 +132,13 @@ export default {
         const stremioType = rest[1];
         const { rawId, mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
 
-        // 1. Resolve ShowBox streams first without waiting on subtitles
-        const { streams, cleanTitle, debug } = await resolveStreamsFast({
+        const { streams, cleanTitle, debug } = await resolveShowboxStreams({
           stremioId: rawId,
           stremioType,
           token: cfg.t,
           playbackMode: cfg.playbackMode || 'both',
         });
 
-        // 2. Warm subtitles in the background so /subtitles hits a warm cache
         if (cfg.includeSubs && ctx && typeof ctx.waitUntil === 'function') {
           ctx.waitUntil(
             fetchSubtitlesForMedia({
