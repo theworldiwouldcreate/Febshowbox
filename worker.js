@@ -1,298 +1,125 @@
-import { buildManifest } from './manifest.js';
-import {
-  normalizeFebboxToken,
-  isPlausibleToken,
-  encodeConfigToken,
-  decodeConfigToken,
-} from './crypto.js';
 import { validateFebboxToken, resolveShowboxStreams } from './showbox.js';
-import { formatStreamCard, sortStreamsByStarTier, DEFAULT_FORMATTER } from './formatters.js';
-import { fetchSubtitlesForMedia } from './fetcher.js';
 
 const CORS_HEADERS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+  'Access-Control-Allow-Methods': 'GET, OPTIONS',
   'Access-Control-Allow-Headers': 'Content-Type',
 };
 
-const EDGE_CACHE_TTL_SEC = 20 * 60;      // 20 minutes on Cloudflare Edge (0 Worker RAM)
-const KV_CACHE_TTL_SEC = 6 * 60 * 60;    // 6 hours persistent episode stream cache in SHARE_MAP_KV
-
-function jsonResp(data, status = 200, extraHeaders = {}) {
+function jsonResp(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       ...CORS_HEADERS,
-      ...extraHeaders,
     },
   });
 }
 
-function getBaseUrl(request) {
-  const u = new URL(request.url);
-  return `${u.protocol}//${u.host}`;
-}
-
-function extractAddonIdAndEpisode(restSegments) {
-  const rawJoined = decodeURIComponent(restSegments.slice(2).join('/'));
-  const withoutJson = rawJoined.replace(/\.json$/i, '');
-  const idPart = withoutJson.split('/')[0];
-  const parts = idPart.split(':');
-  const isTmdb = idPart.startsWith('tmdb:');
-  const mediaLookupId = isTmdb ? `${parts[0]}:${parts[1]}` : parts[0];
-  const seasonStr = isTmdb ? parts[2] : parts[1];
-  const episodeStr = isTmdb ? parts[3] : parts[2];
-
-  return {
-    rawId: idPart,
-    mediaLookupId,
-    season:
-      seasonStr != null && seasonStr !== '' && !Number.isNaN(Number(seasonStr))
-        ? Number(seasonStr)
-        : null,
-    episode:
-      episodeStr != null && episodeStr !== '' && !Number.isNaN(Number(episodeStr))
-        ? Number(episodeStr)
-        : null,
-  };
-}
-
-async function resolveAndCacheEpisode({ env, stremioType, rawId, token, playbackMode }) {
-  const kvKey = `streams:${stremioType}:${rawId}:${playbackMode}`;
-
-  if (env.SHARE_MAP_KV) {
-    try {
-      const existing = await env.SHARE_MAP_KV.get(kvKey, { type: 'json' });
-      if (existing && Array.isArray(existing.streams) && existing.streams.length > 0) {
-        return existing;
-      }
-    } catch (_) {}
+function decodeConfig(encoded) {
+  if (!encoded) return {};
+  try {
+    const norm = String(encoded).replace(/-/g, '+').replace(/_/g, '/');
+    const pad = norm.length % 4 ? '='.repeat(4 - (norm.length % 4)) : '';
+    const bin = atob(norm + pad);
+    const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+    return JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return {};
   }
+}
 
-  const fresh = await resolveShowboxStreams({
-    stremioId: rawId,
-    stremioType,
-    token,
-    playbackMode,
-    kv: env.SHARE_MAP_KV || null,
-  });
-
-  if (fresh && Array.isArray(fresh.streams) && fresh.streams.length > 0) {
-    const payload = {
-      streams: fresh.streams,
-      cleanTitle: fresh.cleanTitle,
-      debug: fresh.debug,
+function mapToStremioStreams(resolved, formatter = 'compact') {
+  const title = resolved.cleanTitle || 'Stream';
+  return (resolved.streams || []).map((s) => {
+    const q = s.isOrg ? 'ORG' : s.quality || '720p';
+    const sizePart = s.size ? ` • ${s.size}` : '';
+    const name =
+      formatter === 'minimal'
+        ? q
+        : formatter === 'badge'
+          ? `[${q}] FebBox`
+          : `ShowBoxFeb\n${q}`;
+    return {
+      name,
+      title: `${title}\n${s.isOrg ? 'ORG' : 'HLS'}${sizePart}`,
+      url: s.url,
+      behaviorHints: {
+        notWebReady: false,
+        ...(s.filename ? { filename: s.filename } : {}),
+      },
     };
-
-    if (env.SHARE_MAP_KV) {
-      await env.SHARE_MAP_KV.put(kvKey, JSON.stringify(payload), {
-        expirationTtl: KV_CACHE_TTL_SEC,
-      }).catch(() => {});
-    }
-    return payload;
-  }
-
-  return fresh;
+  });
 }
 
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
     const url = new URL(request.url);
-    const pathname = url.pathname;
-    const baseUrl = getBaseUrl(request);
-    const secret = env.CONFIG_SECRET || '';
+    const parts = url.pathname.split('/').filter(Boolean);
 
-    if (pathname === '/api/validate-token' && request.method === 'POST') {
-      const body = await request.json().catch(() => ({}));
-      const cleanToken = normalizeFebboxToken(body.token);
-      if (!isPlausibleToken(cleanToken)) {
-        return jsonResp({ isValid: false, message: 'Token format looks invalid.' }, 400);
-      }
-      const result = await validateFebboxToken(cleanToken);
-      return jsonResp(result);
+    if (url.pathname === '/health') {
+      return jsonResp({ ok: true, kvBound: Boolean(env.SHARE_MAP_KV) });
     }
 
-    if (pathname === '/api/create-config' && request.method === 'POST') {
-      const body = await request.json().catch(() => ({}));
-      const cleanToken = normalizeFebboxToken(body.token);
-      if (!isPlausibleToken(cleanToken)) {
-        return jsonResp({ error: 'Valid FebBox ui cookie is required.' }, 400);
-      }
+    const manifestIdx = parts.indexOf('manifest.json');
+    if (manifestIdx !== -1) {
+      return jsonResp({
+        id: 'org.theworldiwouldcreate.febshowbox',
+        version: '1.0.0',
+        name: 'FebShow',
+        description: 'ShowBox & FebBox resolver',
+        resources: ['stream'],
+        types: ['movie', 'series'],
+        idPrefixes: ['tt', 'tmdb:'],
+        catalogs: [],
+      });
+    }
 
-      const configToken = await encodeConfigToken(
-        {
-          t: cleanToken,
-          label: String(body.label || '').slice(0, 24),
-          formatter: body.formatter || DEFAULT_FORMATTER,
-          playbackMode: body.playbackMode || 'both',
-          includeSubs: body.includeSubs !== false,
-          preferredLangs: Array.isArray(body.preferredLangs)
-            ? body.preferredLangs
-            : ['eng', 'tel', 'hin'],
-        },
-        secret
+    const streamIdx = parts.indexOf('stream');
+    if (streamIdx !== -1 && parts.length >= streamIdx + 3) {
+      const configSegment = streamIdx > 0 ? parts[streamIdx - 1] : '';
+      const cfg = decodeConfig(configSegment);
+      const stremioType = parts[streamIdx + 1];
+      const rawId = decodeURIComponent(
+        parts.slice(streamIdx + 2).join('/').replace(/\.json$/i, '')
       );
+      const token =
+        cfg.uiToken || cfg.token || cfg.cookie || url.searchParams.get('cookie') || '';
+      const playbackMode = cfg.playbackMode || 'both';
+      const formatter = cfg.formatter || 'compact';
+      const wantDebugCard = url.searchParams.get('debug') === '1' || Boolean(cfg.debugCard);
 
-      return jsonResp({ configToken });
-    }
-
-    const parts = pathname.split('/').filter(Boolean);
-    if (parts.length >= 2) {
-      const configToken = parts[0];
-      const rest = parts.slice(1);
-      const cfg = await decodeConfigToken(configToken, secret);
-
-      if (cfg && rest[0] === 'manifest.json') {
-        return jsonResp(
-          buildManifest({
-            isConfigured: true,
-            baseUrl,
-            addonName: cfg.label || '',
-          })
-        );
+      if (rawId === 'check-cookie') {
+        const check = await validateFebboxToken(token);
+        return jsonResp({ streams: [], check });
       }
 
-      if (cfg && rest[0] === 'stream' && rest.length >= 3) {
-        const edgeCache = typeof caches !== 'undefined' ? caches.default : null;
-        const cacheKey = new Request(url.toString(), { method: 'GET' });
+      const resolved = await resolveShowboxStreams({
+        stremioId: rawId,
+        stremioType,
+        token,
+        playbackMode,
+        kv: env.SHARE_MAP_KV || null,
+        searchProxyUrl: cfg.searchProxyUrl || env.SEARCH_PROXY_URL || '',
+      });
 
-        if (edgeCache) {
-          const cached = await edgeCache.match(cacheKey);
-          if (cached) {
-            return cached;
-          }
-        }
+      const streams = mapToStremioStreams(resolved, formatter);
 
-        const stremioType = rest[1];
-        const { rawId, mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
-        const playbackMode = cfg.playbackMode || 'both';
-
-        const resolvedData = await resolveAndCacheEpisode({
-          env,
-          stremioType,
-          rawId,
-          token: cfg.t,
-          playbackMode,
-        });
-
-        // Background next-episode pre-warm in KV
-        if (
-          stremioType === 'series' &&
-          season != null &&
-          episode != null &&
-          ctx &&
-          typeof ctx.waitUntil === 'function'
-        ) {
-          const nextRawId = `${mediaLookupId}:${season}:${episode + 1}`;
-          ctx.waitUntil(
-            resolveAndCacheEpisode({
-              env,
-              stremioType,
-              rawId: nextRawId,
-              token: cfg.t,
-              playbackMode,
-            }).catch(() => {})
-          );
-        }
-
-        // Background subtitle pre-fetch so stream response isn't delayed
-        if (cfg.includeSubs && ctx && typeof ctx.waitUntil === 'function') {
-          ctx.waitUntil(
-            fetchSubtitlesForMedia({
-              stremioType,
-              imdbId: mediaLookupId,
-              season,
-              episode,
-              preferredLangs: cfg.preferredLangs || [],
-            }).catch(() => [])
-          );
-        }
-
-        const sorted = sortStreamsByStarTier(resolvedData.streams || []);
-        const formatted = sorted.map((s) => {
-          const card = formatStreamCard(s, {
-            formatter: cfg.formatter || DEFAULT_FORMATTER,
-            cleanTitle: resolvedData.cleanTitle,
-            addonLabel: cfg.label || '',
-            subtitles: [],
-          });
-          return {
-            name: card.name,
-            title: card.title,
-            url: s.url,
-            behaviorHints: {
-              bingeGroup: `febshow-${cfg.formatter || DEFAULT_FORMATTER}`,
-              ...(s.headers ? { notWebReady: true, proxyHeaders: { request: s.headers } } : {}),
-            },
-          };
-        });
-
-        if (formatted.length === 0) {
-          return jsonResp({
-            streams: [
-              {
-                name: '⚠️ FebShow Debug',
-                title: `No streams returned\n${resolvedData.debug || rawId}`,
-                url: 'https://febbox.com',
-              },
-            ],
-          });
-        }
-
-        const response = jsonResp(
-          { streams: formatted },
-          200,
-          { 'Cache-Control': `public, max-age=${EDGE_CACHE_TTL_SEC}` }
-        );
-
-        if (edgeCache && ctx && typeof ctx.waitUntil === 'function') {
-          ctx.waitUntil(edgeCache.put(cacheKey, response.clone()));
-        }
-
-        return response;
-      }
-
-      if (cfg && rest[0] === 'subtitles' && rest.length >= 3) {
-        const stremioType = rest[1];
-        const { mediaLookupId, season, episode } = extractAddonIdAndEpisode(rest);
-
-        const subs = await fetchSubtitlesForMedia({
-          stremioType,
-          imdbId: mediaLookupId,
-          season,
-          episode,
-          preferredLangs: cfg.preferredLangs || [],
-        });
-
-        return jsonResp({
-          subtitles: subs.map((s, idx) => ({
-            id: s.id || `febshow-sub-${idx + 1}`,
-            url: s.url,
-            lang: s.lang,
-          })),
+      if (streams.length === 0 && wantDebugCard) {
+        streams.push({
+          name: 'FebShow Debug',
+          title: `No streams returned\n${resolved.debug || 'unknown'}`,
+          url: 'https://example.invalid/debug.mp4',
         });
       }
+
+      return jsonResp({ streams });
     }
 
-    if (pathname === '/manifest.json') {
-      return jsonResp(buildManifest({ isConfigured: false, baseUrl }));
-    }
-
-    if (env.ASSETS) {
-      const assetResp = await env.ASSETS.fetch(request);
-      if (assetResp && assetResp.status !== 404) {
-        return assetResp;
-      }
-      if (pathname === '/' || pathname === '/configure') {
-        return env.ASSETS.fetch(new Request(`${baseUrl}/index.html`, request));
-      }
-    }
-
-    return new Response('Not Found', { status: 404, headers: CORS_HEADERS });
+    return jsonResp({ error: 'Not found' }, 404);
   },
 };
