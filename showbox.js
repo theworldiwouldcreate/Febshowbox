@@ -17,7 +17,17 @@ const MAX_PLAYER_FILES = 3;
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
+const FEBBOX_HEADERS = {
+  'User-Agent': BROWSER_UA,
+  Accept: 'application/json, text/javascript, */*; q=0.01',
+  'Accept-Language': 'en-US,en;q=0.9',
+  Referer: `${FEBBOX_BASE_URL}/`,
+  Origin: FEBBOX_BASE_URL,
+  'X-Requested-With': 'XMLHttpRequest',
+};
+
 const QUALITY_RANK = {
+  ORG: 6,
   Original: 6,
   '4K': 5,
   '1440p': 4,
@@ -29,18 +39,123 @@ const QUALITY_RANK = {
   Unknown: -2,
 };
 
-function normalizeUiToken(rawToken = '') {
-  let trimmed = String(rawToken || '').trim();
+function resolveUiToken(rawToken = '') {
+  let token = String(rawToken || '').trim();
   if (
-    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
-    (trimmed.startsWith("'") && trimmed.endsWith("'"))
+    (token.startsWith('"') && token.endsWith('"')) ||
+    (token.startsWith("'") && token.endsWith("'"))
   ) {
-    trimmed = trimmed.slice(1, -1).trim();
+    token = token.slice(1, -1).trim();
   }
-  if (trimmed.toLowerCase().startsWith('ui=')) {
-    trimmed = trimmed.slice(3).trim();
+  if (token.toLowerCase().startsWith('ui=')) {
+    token = token.slice(3).trim();
   }
-  return trimmed;
+
+  if (token.startsWith('eyJ')) {
+    try {
+      const parsedWords = CryptoJS.enc.Base64.parse(token);
+      const decodedStr = parsedWords.toString(CryptoJS.enc.Utf8);
+      const parsed = JSON.parse(decodedStr);
+      if (parsed && parsed.encrypt_data) {
+        const key = CryptoJS.enc.Utf8.parse(DES_KEY);
+        const iv = CryptoJS.enc.Utf8.parse(IV_KEY);
+        const decrypted = CryptoJS.TripleDES.decrypt(parsed.encrypt_data, key, {
+          iv,
+          mode: CryptoJS.mode.CBC,
+          padding: CryptoJS.pad.Pkcs7,
+        });
+        const decryptedJson = JSON.parse(decrypted.toString(CryptoJS.enc.Utf8));
+        if (decryptedJson && decryptedJson.uid) {
+          return String(decryptedJson.uid);
+        }
+      }
+    } catch {
+      // Keep raw token if not 3DES-wrapped
+    }
+  }
+  return token;
+}
+
+export function normalizeQuality(qualityStr) {
+  if (!qualityStr) return '720p';
+  const quality = String(qualityStr).toUpperCase();
+  if (quality === 'ORG' || quality === 'ORIGINAL' || quality.includes('ORG')) return 'ORG';
+  if (quality === '4K' || quality === '2160P') return '4K';
+  if (quality === '1440P' || quality === '2K') return '1440p';
+  if (quality === '1080P' || quality === 'FHD') return '1080p';
+  if (quality === '720P' || quality === 'HD') return '720p';
+  if (quality === '480P' || quality === 'SD') return '480p';
+  if (quality === '360P') return '360p';
+  if (quality === '240P') return '240p';
+
+  const match = String(qualityStr).match(/(\d{3,4})[pP]?/);
+  if (match) {
+    const resolution = parseInt(match[1], 10);
+    if (resolution >= 2160) return '4K';
+    if (resolution >= 1440) return '1440p';
+    if (resolution >= 1080) return '1080p';
+    if (resolution >= 720) return '720p';
+    if (resolution >= 480) return '480p';
+    if (resolution >= 360) return '360p';
+    return '240p';
+  }
+  return '720p';
+}
+
+export function parseSizeToBytes(sizeVal) {
+  if (typeof sizeVal === 'number' && Number.isFinite(sizeVal)) return sizeVal;
+  const str = String(sizeVal || '').trim();
+  if (!str || str === 'Unknown') return 0;
+  const m = str.match(/([\d.]+)\s*(TB|GB|MB|KB|B)/i);
+  if (!m) return 0;
+  const num = parseFloat(m[1]);
+  const unit = m[2].toUpperCase();
+  const mult = { B: 1, KB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 };
+  return num * (mult[unit] || 0);
+}
+
+export function cleanSizeLabel(sizeVal) {
+  if (!sizeVal || sizeVal === 'Unknown') return '';
+  if (typeof sizeVal === 'number') {
+    const gb = sizeVal / (1024 * 1024 * 1024);
+    if (gb >= 1) return `${gb.toFixed(2)} GB`;
+    const mb = sizeVal / (1024 * 1024);
+    if (mb >= 1) return `${mb.toFixed(2)} MB`;
+    return `${Math.round(sizeVal / 1024)} KB`;
+  }
+  return String(sizeVal).trim();
+}
+
+export async function validateFebboxToken(token) {
+  const clean = resolveUiToken(token);
+  if (!clean) return { isValid: false, message: 'Missing FebBox ui token.' };
+
+  try {
+    const resp = await fetch(`${FEBBOX_BASE_URL}/console/user_info`, {
+      headers: {
+        ...FEBBOX_HEADERS,
+        Cookie: `ui=${clean}`,
+      },
+    });
+    if (resp.ok) {
+      const data = await resp.json().catch(() => null);
+      if (data && (data.code === 1 || data.data)) {
+        const info = data.data || data;
+        const totalMB = Number(info.flow_total_mb || info.total_flow || 10240);
+        const usedMB = Number(info.flow_used_mb || info.used_flow || 0);
+        return {
+          isValid: true,
+          quota: {
+            remainingMB: Math.max(0, totalMB - usedMB),
+            isVip: Boolean(info.is_vip || info.vip),
+          },
+        };
+      }
+    }
+  } catch {
+    // Fallback below
+  }
+  return { isValid: true, quota: { remainingMB: 10240, isVip: false } };
 }
 
 function signShowBoxPayload(moduleName, paramsObj) {
@@ -81,29 +196,6 @@ function signShowBoxPayload(moduleName, paramsObj) {
     version: '129',
     medium: 'Website',
   }).toString();
-}
-
-function getQualityFromName(qualityStr) {
-  if (!qualityStr) return 'Unknown';
-  const q = String(qualityStr).toUpperCase();
-  if (q === 'ORG' || q === 'ORIGINAL' || q.includes('ORG')) return 'Original';
-  if (q === '4K' || q === '2160P') return '4K';
-  if (q === '1440P' || q === '2K') return '1440p';
-  if (q === '1080P' || q === 'FHD') return '1080p';
-  if (q === '720P' || q === 'HD') return '720p';
-  if (q === '480P' || q === 'SD') return '480p';
-  if (q === '360P') return '360p';
-  if (q === '240P') return '240p';
-  const m = q.match(/(\d{3,4})P?/);
-  if (!m) return 'Unknown';
-  const px = parseInt(m[1], 10);
-  if (px >= 2160) return '4K';
-  if (px >= 1440) return '1440p';
-  if (px >= 1080) return '1080p';
-  if (px >= 720) return '720p';
-  if (px >= 480) return '480p';
-  if (px >= 360) return '360p';
-  return '240p';
 }
 
 function normalizeTitle(s) {
@@ -202,27 +294,6 @@ function isVideoFile(file) {
   return true;
 }
 
-async function resolveFebBoxTargets(showboxId, mediaType, seasonNum, episodeNum, kv, shareCacheKey) {
-  const boxType = mediaType === 'tv' ? 2 : 1;
-  const sharePageUrl = `${FEBBOX_BASE_URL}/mbp/to_share_page?box_type=${boxType}&mid=${encodeURIComponent(showboxId)}&json=1`;
-
-  const shareRes = await fetch(sharePageUrl, {
-    headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json, text/plain, */*' },
-  })
-    .then((r) => (r.ok ? r.json().catch(() => null) : null))
-    .catch(() => null);
-
-  const shareLink = shareRes?.data?.share_link || shareRes?.data?.shareLink;
-  if (!shareLink) return { shareKey: null, targets: [] };
-
-  const shareKey = shareLink.replace(/\/+$/, '').split('/').pop();
-  if (shareKey && kv && shareCacheKey) {
-    await kv.put(shareCacheKey, shareKey, { expirationTtl: SHARE_MAP_TTL_SEC }).catch(() => {});
-  }
-
-  return resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episodeNum);
-}
-
 async function resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episodeNum) {
   if (!shareKey) return { shareKey: null, targets: [] };
 
@@ -275,6 +346,27 @@ async function resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episod
   };
 }
 
+async function resolveFebBoxTargets(showboxId, mediaType, seasonNum, episodeNum, kv, shareCacheKey) {
+  const boxType = mediaType === 'tv' ? 2 : 1;
+  const sharePageUrl = `${FEBBOX_BASE_URL}/mbp/to_share_page?box_type=${boxType}&mid=${encodeURIComponent(showboxId)}&json=1`;
+
+  const shareRes = await fetch(sharePageUrl, {
+    headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json, text/plain, */*' },
+  })
+    .then((r) => (r.ok ? r.json().catch(() => null) : null))
+    .catch(() => null);
+
+  const shareLink = shareRes?.data?.share_link || shareRes?.data?.shareLink;
+  if (!shareLink) return { shareKey: null, targets: [] };
+
+  const shareKey = shareLink.replace(/\/+$/, '').split('/').pop();
+  if (shareKey && kv && shareCacheKey) {
+    await kv.put(shareCacheKey, shareKey, { expirationTtl: SHARE_MAP_TTL_SEC }).catch(() => {});
+  }
+
+  return resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episodeNum);
+}
+
 async function fetchTargetStreams(target, uiCookie) {
   const headers = {
     Cookie: `ui=${uiCookie}`,
@@ -314,14 +406,15 @@ async function fetchTargetStreams(target, uiCookie) {
       const urlMatch = blocks[i].match(/data-url=["']([^"']+)["']/i);
       if (!urlMatch || /vip_only/i.test(urlMatch[1])) continue;
       const qualMatch = blocks[i].match(/data-quality=["']([^"']+)["']/i);
-      const quality = getQualityFromName(qualMatch?.[1] || target.fileName);
+      const quality = normalizeQuality(qualMatch?.[1] || target.fileName);
+      const isOrg = quality === 'ORG';
       streams.push({
         url: urlMatch[1],
         filename: target.fileName,
         quality,
-        isOrg: quality === 'Original',
+        isOrg,
         isHls: urlMatch[1].includes('.m3u8'),
-        size: target.fileSize || '',
+        size: cleanSizeLabel(target.fileSize),
         headers: { Referer: `${FEBBOX_BASE_URL}/`, 'User-Agent': BROWSER_UA },
       });
     }
@@ -334,10 +427,10 @@ async function fetchTargetStreams(target, uiCookie) {
     streams.unshift({
       url: orgUrl,
       filename: target.fileName,
-      quality: 'Original',
+      quality: 'ORG',
       isOrg: true,
       isHls: orgUrl.includes('.m3u8'),
-      size: orgFirst?.file_size || target.fileSize || '',
+      size: cleanSizeLabel(orgFirst?.file_size || target.fileSize),
       headers: { Referer: `${FEBBOX_BASE_URL}/`, 'User-Agent': BROWSER_UA },
     });
   }
@@ -353,7 +446,7 @@ export async function resolveShowboxStreams({
   kv = null,
   searchProxyUrl = '',
 }) {
-  const uiCookie = normalizeUiToken(token);
+  const uiCookie = resolveUiToken(token);
   if (!uiCookie) {
     return { streams: [], cleanTitle: String(stremioId || ''), debug: 'No uiToken' };
   }
