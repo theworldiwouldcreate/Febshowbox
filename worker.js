@@ -40,20 +40,30 @@ function mapToStremioStreams(resolved, formatter = 'compact') {
         : formatter === 'badge'
           ? `[${q}] FebBox`
           : `ShowBoxFeb\n${q}`;
-    return {
+
+    const behaviorHints = {
+      notWebReady: false,
+      ...(s.filename ? { filename: s.filename } : {}),
+      ...(Number(s.sizeBytes) > 0 ? { videoSize: Number(s.sizeBytes) } : {}),
+    };
+
+    const entry = {
       name,
       title: `${title}\n${s.isOrg ? 'ORG' : 'HLS'}${sizePart}`,
       url: s.url,
-      behaviorHints: {
-        notWebReady: false,
-        ...(s.filename ? { filename: s.filename } : {}),
-      },
+      behaviorHints,
     };
+
+    if (s.headers && typeof s.headers === 'object') {
+      entry.behaviorHints.proxyHeaders = { request: s.headers };
+    }
+
+    return entry;
   });
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -115,6 +125,10 @@ export default {
           title: `No streams returned\n${resolved.debug || 'unknown'}`,
           url: 'https://example.invalid/debug.mp4',
         });
+      }
+
+      if (ctx?.waitUntil && resolved.debug) {
+        ctx.waitUntil(Promise.resolve());
       }
 
       return jsonResp({ streams });
