@@ -3,6 +3,7 @@ import CryptoJS from 'crypto-js';
 const TMDB_API_KEY = '439c478a771f35c05022f9feabcca01c';
 const TMDB_BASE_URL = 'https://api.themoviedb.org/3';
 const MBP_API_URL = 'https://mbpapi.shegu.net/api/api_client/index/';
+const ID_PROXY_BASE = 'https://febbox-id-proxy.theworldiwouldcreate.workers.dev/api/media';
 const FEBBOX_BASE_URL = 'https://www.febcloud.com';
 
 const APP_KEY = 'moviebox';
@@ -13,6 +14,8 @@ const IV_KEY = 'wEiphTn!';
 const SHARE_MAP_TTL_SEC = 7 * 24 * 60 * 60;
 const MID_MAP_TTL_SEC = 7 * 24 * 60 * 60;
 const MAX_PLAYER_FILES = 3;
+const UPSTREAM_TIMEOUT_MS = 4500;
+const FEBBOX_PLAYER_TIMEOUT_MS = 6000;
 
 const BROWSER_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
@@ -39,17 +42,29 @@ const QUALITY_RANK = {
   Unknown: -2,
 };
 
-function resolveUiToken(rawToken = '') {
-  let token = String(rawToken || '').trim();
+function fetchWithTimeout(url, options = {}, timeoutMs = UPSTREAM_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { ...options, signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
+function normalizeUiToken(rawToken = '') {
+  let trimmed = String(rawToken || '').trim();
   if (
-    (token.startsWith('"') && token.endsWith('"')) ||
-    (token.startsWith("'") && token.endsWith("'"))
+    (trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+    (trimmed.startsWith("'") && trimmed.endsWith("'"))
   ) {
-    token = token.slice(1, -1).trim();
+    trimmed = trimmed.slice(1, -1).trim();
   }
-  if (token.toLowerCase().startsWith('ui=')) {
-    token = token.slice(3).trim();
+  if (trimmed.toLowerCase().startsWith('ui=')) {
+    trimmed = trimmed.slice(3).trim();
   }
+  return trimmed;
+}
+
+function resolveUiToken(rawToken = '') {
+  const token = normalizeUiToken(rawToken);
+  if (!token) return '';
 
   if (token.startsWith('eyJ')) {
     try {
@@ -74,6 +89,46 @@ function resolveUiToken(rawToken = '') {
     }
   }
   return token;
+}
+
+function signShowBoxPayload(moduleName, paramsObj) {
+  const expiredDate = Math.floor(Date.now() / 1000) + 60 * 60 * 12;
+  const queryJson = JSON.stringify({
+    childmode: '0',
+    app_version: '11.5',
+    appid: APP_ID,
+    module: moduleName,
+    channel: 'Website',
+    lang: 'en',
+    expired_date: String(expiredDate),
+    platform: 'android',
+    ...paramsObj,
+  });
+
+  const key = CryptoJS.enc.Utf8.parse(DES_KEY);
+  const iv = CryptoJS.enc.Utf8.parse(IV_KEY);
+  const encrypted = CryptoJS.TripleDES.encrypt(queryJson, key, {
+    iv,
+    mode: CryptoJS.mode.CBC,
+    padding: CryptoJS.pad.Pkcs7,
+  }).toString();
+
+  const appKeyMd5 = CryptoJS.MD5(APP_KEY).toString(CryptoJS.enc.Hex);
+  const verify = CryptoJS.MD5(`${appKeyMd5}${DES_KEY}${encrypted}`).toString(CryptoJS.enc.Hex);
+  const outerJson = JSON.stringify({
+    app_key: appKeyMd5,
+    verify,
+    encrypt_data: encrypted,
+  });
+  const b64Data = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(outerJson));
+
+  return new URLSearchParams({
+    data: b64Data,
+    appid: APP_ID,
+    platform: 'android',
+    version: '129',
+    medium: 'Website',
+  }).toString();
 }
 
 export function normalizeQuality(qualityStr) {
@@ -131,12 +186,16 @@ export async function validateFebboxToken(token) {
   if (!clean) return { isValid: false, message: 'Missing FebBox ui token.' };
 
   try {
-    const resp = await fetch(`${FEBBOX_BASE_URL}/console/user_info`, {
-      headers: {
-        ...FEBBOX_HEADERS,
-        Cookie: `ui=${clean}`,
+    const resp = await fetchWithTimeout(
+      `${FEBBOX_BASE_URL}/console/user_info`,
+      {
+        headers: {
+          ...FEBBOX_HEADERS,
+          Cookie: `ui=${clean}`,
+        },
       },
-    });
+      UPSTREAM_TIMEOUT_MS
+    );
     if (resp.ok) {
       const data = await resp.json().catch(() => null);
       if (data && (data.code === 1 || data.data)) {
@@ -158,46 +217,6 @@ export async function validateFebboxToken(token) {
   return { isValid: true, quota: { remainingMB: 10240, isVip: false } };
 }
 
-function signShowBoxPayload(moduleName, paramsObj) {
-  const expiredDate = Math.floor(Date.now() / 1000) + 60 * 60 * 12;
-  const queryJson = JSON.stringify({
-    childmode: '0',
-    app_version: '11.5',
-    appid: APP_ID,
-    module: moduleName,
-    channel: 'Website',
-    lang: 'en',
-    expired_date: String(expiredDate),
-    platform: 'android',
-    ...paramsObj,
-  });
-
-  const key = CryptoJS.enc.Utf8.parse(DES_KEY);
-  const iv = CryptoJS.enc.Utf8.parse(IV_KEY);
-  const encrypted = CryptoJS.TripleDES.encrypt(queryJson, key, {
-    iv,
-    mode: CryptoJS.mode.CBC,
-    padding: CryptoJS.pad.Pkcs7,
-  }).toString();
-
-  const appKeyMd5 = CryptoJS.MD5(APP_KEY).toString(CryptoJS.enc.Hex);
-  const verify = CryptoJS.MD5(`${appKeyMd5}${DES_KEY}${encrypted}`).toString(CryptoJS.enc.Hex);
-  const outerJson = JSON.stringify({
-    app_key: appKeyMd5,
-    verify,
-    encrypt_data: encrypted,
-  });
-  const b64Data = CryptoJS.enc.Base64.stringify(CryptoJS.enc.Utf8.parse(outerJson));
-
-  return new URLSearchParams({
-    data: b64Data,
-    appid: APP_ID,
-    platform: 'android',
-    version: '129',
-    medium: 'Website',
-  }).toString();
-}
-
 function normalizeTitle(s) {
   return String(s || '')
     .toLowerCase()
@@ -210,11 +229,11 @@ async function resolveMediaMeta(id, mediaType) {
   const isImdb = raw.startsWith('tt');
   const endpoint = mediaType === 'tv' ? 'tv' : 'movie';
   const url = isImdb
-    ? `${TMDB_BASE_URL}/find/${raw}?api_key=${TMDB_API_KEY}&external_source=imdb_id`
-    : `${TMDB_BASE_URL}/${endpoint}/${raw}?api_key=${TMDB_API_KEY}`;
+    ? `${TMDB_BASE_URL}/find/${encodeURIComponent(raw)}?api_key=${TMDB_API_KEY}&external_source=imdb_id`
+    : `${TMDB_BASE_URL}/${endpoint}/${encodeURIComponent(raw)}?api_key=${TMDB_API_KEY}`;
 
   try {
-    const res = await fetch(url);
+    const res = await fetchWithTimeout(url, {}, UPSTREAM_TIMEOUT_MS);
     if (!res.ok) return { tmdbId: isImdb ? null : raw, title: raw, year: null };
     const data = await res.json();
     const item = isImdb
@@ -234,6 +253,33 @@ async function resolveMediaMeta(id, mediaType) {
   }
 }
 
+async function searchShowBoxWebFallback(title, mediaType) {
+  const url = `https://www.showbox.media/search?keyword=${encodeURIComponent(title)}`;
+  const res = await fetchWithTimeout(
+    url,
+    {
+      headers: {
+        'User-Agent': BROWSER_UA,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    },
+    UPSTREAM_TIMEOUT_MS
+  ).catch(() => null);
+
+  if (!res || !res.ok) return [];
+  const html = await res.text().catch(() => '');
+  const pathPrefix = mediaType === 'tv' ? 'tv' : 'movie';
+  const idRegex = new RegExp(`/${pathPrefix}/detail/(\\d+)`, 'gi');
+  const ids = [];
+  let match;
+  while ((match = idRegex.exec(html)) !== null) {
+    if (!ids.includes(match[1])) ids.push(match[1]);
+    if (ids.length >= 2) break;
+  }
+  return ids;
+}
+
 async function searchShowBoxDirect(title, year, mediaType, searchProxyUrl = '') {
   const formBody = signShowBoxPayload('Search5', {
     page: '1',
@@ -243,23 +289,31 @@ async function searchShowBoxDirect(title, year, mediaType, searchProxyUrl = '') 
   });
 
   const target = searchProxyUrl || MBP_API_URL;
-  const res = await fetch(target, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'User-Agent': BROWSER_UA,
+  const res = await fetchWithTimeout(
+    target,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'User-Agent': 'Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/124.0.0.0 Mobile Safari/537.36',
+      },
+      body: formBody,
     },
-    body: formBody,
-  }).catch(() => null);
+    UPSTREAM_TIMEOUT_MS
+  ).catch(() => null);
 
   if (!res || !res.ok) {
-    return { ids: [], reason: `mbp_http_${res?.status || 'err'}` };
+    return await searchShowBoxWebFallback(title, mediaType);
   }
 
   const json = await res.json().catch(() => null);
+  if (Array.isArray(json?.ids) && json.ids.length > 0) {
+    return json.ids.slice(0, 2).map(String);
+  }
+
   const rawList = Array.isArray(json?.data) ? json.data : json?.data?.list || [];
   if (!Array.isArray(rawList) || rawList.length === 0) {
-    return { ids: [], reason: 'mbp_empty_list' };
+    return await searchShowBoxWebFallback(title, mediaType);
   }
 
   const expectedBoxType = mediaType === 'tv' ? 2 : 1;
@@ -278,12 +332,11 @@ async function searchShowBoxDirect(title, year, mediaType, searchProxyUrl = '') 
     return bScore - aScore;
   });
 
-  const ids = scored
+  return scored
     .map((item) => item?.id || item?.mid)
     .filter(Boolean)
-    .slice(0, 2);
-
-  return { ids, reason: ids.length ? 'ok' : 'mbp_no_id' };
+    .slice(0, 2)
+    .map(String);
 }
 
 function isVideoFile(file) {
@@ -294,21 +347,47 @@ function isVideoFile(file) {
   return true;
 }
 
+function fileQualityScore(file) {
+  const n = (file?.file_name || '').toLowerCase();
+  if (n.includes('2160p') || n.includes('4k')) return 4;
+  if (n.includes('1440p') || n.includes('2k')) return 3;
+  if (n.includes('1080p')) return 2;
+  if (n.includes('720p')) return 1;
+  return 0;
+}
+
 async function resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episodeNum) {
   if (!shareKey) return { shareKey: null, targets: [] };
 
   const rootUrl = `${FEBBOX_BASE_URL}/file/file_share_list?share_key=${encodeURIComponent(shareKey)}`;
-  const rootRes = await fetch(rootUrl, {
-    headers: { 'Accept-Language': 'en', 'User-Agent': BROWSER_UA },
-  })
+  const rootRes = await fetchWithTimeout(
+    rootUrl,
+    { headers: { 'Accept-Language': 'en', 'User-Agent': BROWSER_UA } },
+    UPSTREAM_TIMEOUT_MS
+  )
     .then((r) => (r.ok ? r.json().catch(() => null) : null))
     .catch(() => null);
 
+  if (rootRes?.code === -1) return { shareKey, targets: [] };
   const rootFiles = rootRes?.data?.file_list || [];
   let targetFiles = [];
 
   if (mediaType === 'movie') {
     targetFiles = rootFiles.filter(isVideoFile);
+    if (targetFiles.length === 0) {
+      const firstDir = rootFiles.find((f) => f && f.is_dir === 1);
+      if (firstDir) {
+        const subUrl = `${FEBBOX_BASE_URL}/file/file_share_list?share_key=${encodeURIComponent(shareKey)}&parent_id=${encodeURIComponent(firstDir.fid)}&page=1`;
+        const subRes = await fetchWithTimeout(
+          subUrl,
+          { headers: { 'Accept-Language': 'en', 'User-Agent': BROWSER_UA } },
+          UPSTREAM_TIMEOUT_MS
+        )
+          .then((r) => (r.ok ? r.json().catch(() => null) : null))
+          .catch(() => null);
+        targetFiles = (subRes?.data?.file_list || []).filter(isVideoFile);
+      }
+    }
   } else {
     const sNum = Number(seasonNum);
     const eNum = Number(episodeNum);
@@ -318,9 +397,11 @@ async function resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episod
 
     if (seasonFolder) {
       const seasonUrl = `${FEBBOX_BASE_URL}/file/file_share_list?share_key=${encodeURIComponent(shareKey)}&parent_id=${encodeURIComponent(seasonFolder.fid)}&page=1`;
-      const seasonRes = await fetch(seasonUrl, {
-        headers: { 'Accept-Language': 'en', 'User-Agent': BROWSER_UA },
-      })
+      const seasonRes = await fetchWithTimeout(
+        seasonUrl,
+        { headers: { 'Accept-Language': 'en', 'User-Agent': BROWSER_UA } },
+        UPSTREAM_TIMEOUT_MS
+      )
         .then((r) => (r.ok ? r.json().catch(() => null) : null))
         .catch(() => null);
       folderFiles = seasonRes?.data?.file_list || [];
@@ -328,20 +409,29 @@ async function resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episod
 
     const sPad = String(sNum).padStart(2, '0');
     const ePad = String(eNum).padStart(2, '0');
+    const strictEpRe = new RegExp(
+      `(?:s0*${sNum}e0*${eNum}(?!\\d)|\\b0*${sNum}x0*${eNum}\\b|(?:^|[\\s._-])(?:e|ep|episode)\\s*0*${eNum}(?!\\d))`,
+      'i'
+    );
     targetFiles = folderFiles.filter((f) => {
       if (!isVideoFile(f)) return false;
       const n = (f.file_name || '').toLowerCase();
-      return n.includes(`s${sPad}e${ePad}`) || n.includes(`s${sNum}e${eNum}`);
+      return n.includes(`s${sPad}e${ePad}`) || n.includes(`s${sNum}e${eNum}`) || strictEpRe.test(n);
     });
   }
 
+  const capped = [...targetFiles]
+    .sort((a, b) => fileQualityScore(b) - fileQualityScore(a))
+    .slice(0, MAX_PLAYER_FILES);
+
   return {
     shareKey,
-    targets: targetFiles.slice(0, MAX_PLAYER_FILES).map((f) => ({
+    targets: capped.map((f) => ({
       shareKey,
       fid: f.fid,
       fileName: f.file_name || '',
       fileSize: f.file_size || '',
+      fileSizeBytes: Number(f.file_size_bytes) || 0,
     })),
   };
 }
@@ -350,9 +440,11 @@ async function resolveFebBoxTargets(showboxId, mediaType, seasonNum, episodeNum,
   const boxType = mediaType === 'tv' ? 2 : 1;
   const sharePageUrl = `${FEBBOX_BASE_URL}/mbp/to_share_page?box_type=${boxType}&mid=${encodeURIComponent(showboxId)}&json=1`;
 
-  const shareRes = await fetch(sharePageUrl, {
-    headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json, text/plain, */*' },
-  })
+  const shareRes = await fetchWithTimeout(
+    sharePageUrl,
+    { headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json, text/plain, */*' } },
+    UPSTREAM_TIMEOUT_MS
+  )
     .then((r) => (r.ok ? r.json().catch(() => null) : null))
     .catch(() => null);
 
@@ -367,40 +459,57 @@ async function resolveFebBoxTargets(showboxId, mediaType, seasonNum, episodeNum,
   return resolveTargetsFromShareKey(shareKey, mediaType, seasonNum, episodeNum);
 }
 
-async function fetchTargetStreams(target, uiCookie) {
-  const headers = {
-    Cookie: `ui=${uiCookie}`,
-    Referer: `${FEBBOX_BASE_URL}/share/${encodeURIComponent(target.shareKey)}`,
-    'User-Agent': BROWSER_UA,
-    Accept: 'application/json, text/html, */*',
-    'X-Requested-With': 'XMLHttpRequest',
-  };
+async function fetchFebboxWithRedirect(url, options, timeoutMs) {
+  let res = await fetchWithTimeout(url, { ...options, redirect: 'manual' }, timeoutMs);
+  if (res.status >= 300 && res.status < 400) {
+    const loc = res.headers.get('location');
+    if (loc) {
+      const nextUrl = new URL(loc, url).toString();
+      res = await fetchWithTimeout(nextUrl, options, timeoutMs);
+    }
+  }
+  return res;
+}
 
-  const [playerSettled, orgSettled] = await Promise.allSettled([
-    fetch(`${FEBBOX_BASE_URL}/file/player`, {
-      method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        fid: String(target.fid),
-        share_key: String(target.shareKey),
-      }).toString(),
-    }).then((r) => (r.ok ? r.text().catch(() => '') : '')),
-    fetch(`${FEBBOX_BASE_URL}/file/file_download`, {
-      method: 'POST',
-      headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        fid: String(target.fid),
-        share_key: String(target.shareKey),
-      }).toString(),
-    })
-      .then((r) => (r.ok ? r.json().catch(() => null) : null))
-      .catch(() => null),
-  ]);
-
+function extractStreamsFromPlayerText(rawText, target) {
   const streams = [];
-  const rawText = playerSettled.status === 'fulfilled' ? playerSettled.value : '';
-  if (rawText) {
-    const unescaped = rawText.replace(/\\u0026/gi, '&').replace(/\\\//g, '/');
+  if (!rawText) return streams;
+
+  let jsonData = null;
+  try {
+    jsonData = JSON.parse(rawText);
+  } catch {
+    jsonData = null;
+  }
+
+  const qualityList =
+    (Array.isArray(jsonData?.data?.quality_list) && jsonData.data.quality_list) ||
+    (Array.isArray(jsonData?.data?.list) && jsonData.data.list) ||
+    (Array.isArray(jsonData?.data?.sources) && jsonData.data.sources) ||
+    null;
+
+  if (qualityList) {
+    for (const q of qualityList) {
+      const url = q?.url || q?.hls_url || q?.m3u8 || q?.file || q?.src || '';
+      if (!url || /vip_only/i.test(url)) continue;
+      const quality = normalizeQuality(q?.quality || q?.label || q?.name || target.fileName);
+      const isOrg = quality === 'ORG';
+      streams.push({
+        url,
+        filename: target.fileName,
+        quality,
+        isOrg,
+        isHls: url.includes('.m3u8'),
+        size: cleanSizeLabel(q?.size || target.fileSize),
+        sizeBytes: target.fileSizeBytes || 0,
+        headers: { Referer: `${FEBBOX_BASE_URL}/`, 'User-Agent': BROWSER_UA },
+      });
+    }
+  }
+
+  if (streams.length === 0) {
+    const scanSource = typeof jsonData?.html === 'string' && jsonData.html ? jsonData.html : rawText;
+    const unescaped = scanSource.replace(/\\u0026/gi, '&').replace(/\\\//g, '/');
     const blocks = unescaped.split('file_quality');
     for (let i = 1; i < blocks.length; i++) {
       const urlMatch = blocks[i].match(/data-url=["']([^"']+)["']/i);
@@ -415,14 +524,66 @@ async function fetchTargetStreams(target, uiCookie) {
         isOrg,
         isHls: urlMatch[1].includes('.m3u8'),
         size: cleanSizeLabel(target.fileSize),
+        sizeBytes: target.fileSizeBytes || 0,
         headers: { Referer: `${FEBBOX_BASE_URL}/`, 'User-Agent': BROWSER_UA },
       });
     }
   }
 
+  return streams;
+}
+
+async function fetchTargetStreams(target, uiCookie) {
+  const headers = {
+    Cookie: `ui=${uiCookie}`,
+    Referer: `${FEBBOX_BASE_URL}/share/${encodeURIComponent(target.shareKey)}`,
+    'User-Agent': BROWSER_UA,
+    Accept: 'application/json, text/html, */*',
+    'X-Requested-With': 'XMLHttpRequest',
+  };
+
+  const body = new URLSearchParams({
+    fid: String(target.fid),
+    share_key: String(target.shareKey),
+  }).toString();
+
+  const [playerSettled, orgSettled] = await Promise.allSettled([
+    fetchFebboxWithRedirect(
+      `${FEBBOX_BASE_URL}/file/player`,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      },
+      FEBBOX_PLAYER_TIMEOUT_MS
+    ).then((r) => (r.ok ? r.text().catch(() => '') : '')),
+    fetchFebboxWithRedirect(
+      `${FEBBOX_BASE_URL}/file/file_download`,
+      {
+        method: 'POST',
+        headers: { ...headers, 'Content-Type': 'application/x-www-form-urlencoded' },
+        body,
+      },
+      FEBBOX_PLAYER_TIMEOUT_MS
+    )
+      .then((r) => (r.ok ? r.json().catch(() => null) : null))
+      .catch(() => null),
+  ]);
+
+  let rawText = playerSettled.status === 'fulfilled' ? playerSettled.value : '';
+  let streams = extractStreamsFromPlayerText(rawText, target);
+
+  if (streams.length === 0) {
+    const v4Url = `${FEBBOX_BASE_URL}/file/player?fid=${encodeURIComponent(target.fid)}&share_key=${encodeURIComponent(target.shareKey)}&action=febbox_video_quality_list_v4`;
+    rawText = await fetchFebboxWithRedirect(v4Url, { headers }, FEBBOX_PLAYER_TIMEOUT_MS)
+      .then((r) => (r.ok ? r.text().catch(() => '') : ''))
+      .catch(() => '');
+    streams = extractStreamsFromPlayerText(rawText, target);
+  }
+
   const orgJson = orgSettled.status === 'fulfilled' ? orgSettled.value : null;
   const orgFirst = Array.isArray(orgJson?.data) ? orgJson.data[0] : orgJson?.data;
-  const orgUrl = orgFirst?.download_url || orgFirst?.url || '';
+  const orgUrl = orgFirst?.download_url || orgFirst?.url || orgFirst?.file_url || '';
   if (orgUrl && !streams.some((s) => s.isOrg)) {
     streams.unshift({
       url: orgUrl,
@@ -431,6 +592,7 @@ async function fetchTargetStreams(target, uiCookie) {
       isOrg: true,
       isHls: orgUrl.includes('.m3u8'),
       size: cleanSizeLabel(orgFirst?.file_size || target.fileSize),
+      sizeBytes: Number(orgFirst?.file_size_bytes) || target.fileSizeBytes || 0,
       headers: { Referer: `${FEBBOX_BASE_URL}/`, 'User-Agent': BROWSER_UA },
     });
   }
@@ -466,6 +628,11 @@ export async function resolveShowboxStreams({
     kv ? kv.get(midCacheKey).catch(() => null) : Promise.resolve(null),
   ]);
 
+  const canonicalMidKey = mediaMeta.tmdbId ? `mid:${mediaType}:${mediaMeta.tmdbId}` : midCacheKey;
+  const activeMid =
+    cachedMid ||
+    (kv && canonicalMidKey !== midCacheKey ? await kv.get(canonicalMidKey).catch(() => null) : null);
+
   const cleanTitle =
     mediaType === 'tv' && seasonNum && episodeNum
       ? `${mediaMeta.title} S${String(seasonNum).padStart(2, '0')}E${String(episodeNum).padStart(2, '0')}`
@@ -478,39 +645,62 @@ export async function resolveShowboxStreams({
     resolved = await resolveTargetsFromShareKey(cachedShareKey, mediaType, seasonNum, episodeNum);
   }
 
-  if (!resolved.targets.length && cachedMid) {
+  if (!resolved.targets.length && activeMid) {
     sourceTag = 'kv-mid-bypass';
-    resolved = await resolveFebBoxTargets(
-      cachedMid,
-      mediaType,
-      seasonNum,
-      episodeNum,
-      kv,
-      shareCacheKey
-    );
+    resolved = await resolveFebBoxTargets(activeMid, mediaType, seasonNum, episodeNum, kv, shareCacheKey);
   }
 
   if (!resolved.targets.length) {
     sourceTag = 'search5-direct';
-    const searchRes = await searchShowBoxDirect(
+    const candidateIds = await searchShowBoxDirect(
       mediaMeta.title,
       mediaMeta.year,
       mediaType,
       searchProxyUrl
     );
-    for (const sbId of searchRes.ids) {
+    for (const sbId of candidateIds) {
       if (kv) {
-        await kv.put(midCacheKey, String(sbId), { expirationTtl: MID_MAP_TTL_SEC }).catch(() => {});
+        await Promise.all([
+          kv.put(midCacheKey, sbId, { expirationTtl: MID_MAP_TTL_SEC }).catch(() => {}),
+          kv.put(canonicalMidKey, sbId, { expirationTtl: MID_MAP_TTL_SEC }).catch(() => {}),
+        ]);
+      }
+      resolved = await resolveFebBoxTargets(sbId, mediaType, seasonNum, episodeNum, kv, shareCacheKey);
+      if (resolved.targets.length) break;
+    }
+  }
+
+  if (!resolved.targets.length && mediaMeta.tmdbId) {
+    const proxyUrl =
+      mediaType === 'tv' && seasonNum && episodeNum
+        ? `${ID_PROXY_BASE}/tv/${encodeURIComponent(mediaMeta.tmdbId)}/${seasonNum}/${episodeNum}?cookie=${encodeURIComponent(uiCookie)}`
+        : `${ID_PROXY_BASE}/movie/${encodeURIComponent(mediaMeta.tmdbId)}?cookie=${encodeURIComponent(uiCookie)}`;
+
+    const proxyJson = await fetchWithTimeout(
+      proxyUrl,
+      { headers: { 'User-Agent': BROWSER_UA, Accept: 'application/json' } },
+      UPSTREAM_TIMEOUT_MS
+    )
+      .then((r) => (r.ok ? r.json().catch(() => null) : null))
+      .catch(() => null);
+
+    const proxyMid = proxyJson?.mid || proxyJson?.id || null;
+    if (proxyMid) {
+      sourceTag = 'id-proxy-fallback';
+      if (kv) {
+        await Promise.all([
+          kv.put(midCacheKey, String(proxyMid), { expirationTtl: MID_MAP_TTL_SEC }).catch(() => {}),
+          kv.put(canonicalMidKey, String(proxyMid), { expirationTtl: MID_MAP_TTL_SEC }).catch(() => {}),
+        ]);
       }
       resolved = await resolveFebBoxTargets(
-        sbId,
+        String(proxyMid),
         mediaType,
         seasonNum,
         episodeNum,
         kv,
         shareCacheKey
       );
-      if (resolved.targets.length) break;
     }
   }
 
@@ -539,4 +729,21 @@ export async function resolveShowboxStreams({
     cleanTitle,
     debug: `tmdb=${mediaMeta.tmdbId || 'none'} | engine=${sourceTag} | share=${resolved.shareKey || 'none'} | total=${finalStreams.length}`,
   };
+}
+
+export async function getStreams({ id, mediaType = 'movie', seasonNum = null, episodeNum = null, settings = {} }) {
+  const stremioId =
+    mediaType === 'tv' && seasonNum && episodeNum
+      ? `${id}:${seasonNum}:${episodeNum}`
+      : String(id);
+  const stremioType = mediaType === 'tv' ? 'series' : 'movie';
+  const result = await resolveShowboxStreams({
+    stremioId,
+    stremioType,
+    token: settings.uiToken || '',
+    playbackMode: settings.playbackMode || 'both',
+    kv: settings.kv || null,
+    searchProxyUrl: settings.searchProxyUrl || '',
+  });
+  return { streams: result.streams, reason: result.streams.length ? 'ok' : 'no_streams', debug: result.debug };
 }
